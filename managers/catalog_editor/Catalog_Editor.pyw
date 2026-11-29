@@ -1123,10 +1123,15 @@ class SatchelManager:
             style.map(widget, fieldbackground=[("disabled", "#171311"), ("!disabled", surface)],
                       foreground=[("disabled", "#82766b"), ("!disabled", text)])
         style.map("TCombobox", selectbackground=[("readonly", surface)], selectforeground=[("readonly", text)])
-        style.configure("TNotebook", tabmargins=(0, 0, 0, 0), borderwidth=1)
-        style.configure("TNotebook.Tab", padding=(13, 7), background=surface, font=(western, 10, "bold"))
-        style.map("TNotebook.Tab", expand=[("selected", (0, 0, 0, 0))],
-                  background=[("selected", accent), ("active", hot)])
+        style.configure("TNotebook", background=background, tabmargins=(0, 0, 0, 0), borderwidth=1)
+        style.configure("TNotebook.Tab", padding=(11, 5), background="#000000", foreground=text, borderwidth=1,
+                        font=(western, 10, "bold"))
+        style.map("TNotebook.Tab",
+                  expand=[("selected", (0, 0, 0, 0))],
+                  background=[("selected", accent), ("active", hot)],
+                  foreground=[("selected", "#fff5e8"), ("active", "#fff5e8")],
+                  font=[("selected", (western, 13, "bold"))],
+                  padding=[("selected", (16, 9))])
         style.configure("Stable.TLabel", font=(body, 10))
         style.configure("StableHeader.TLabel", background=accent, foreground=text, font=(western, 10, "bold"), padding=(8, 6))
         style.configure("StableGroup.TLabel", background="#480908", foreground=text, font=(western, 10, "bold"), padding=(8, 5))
@@ -1470,7 +1475,7 @@ STABLE_HORSES = {
         }
     },
     "7_": {
-        "name": "A. Aitken - Tumbleweed - A. Aitken Livery & Stable",
+        "name": "Tumbleweed - A. Aitken Livery & Stable",
         "horses": {
             "0x9C978CB3": ("A_C_Horse_TennesseeWalker_FlaxenRoan", "Tennessee Walker Flaxen Roan", 150, "Epilogue"),
             "0xE4AD6760": ("A_C_Horse_AmericanStandardbred_SilverTailBuckskin", "American Standardbred Silver Tail Buckskin", 400, "Epilogue"),
@@ -1842,36 +1847,18 @@ class StableManagerApp:
 
     def _build_ui(self):
         self.header = build_manager_header(self.root, "STABLE MANAGER")
-        filters=ttk.Frame(self.root,padding=(12,0,12,6)); filters.pack(fill='x')
-        self.location=tk.StringVar(value='All Locations'); self.search=tk.StringVar()
-        ttk.Label(filters,text='Location').pack(side='left',padx=(0,5))
-        ttk.Combobox(filters,textvariable=self.location,state='readonly',width=22,values=['All Locations']+[v['name'].split(' - ')[0] if k!='7_' else 'Tumbleweed' for k,v in sorted(STABLE_HORSES.items())]).pack(side='left',padx=(0,12))
-        ttk.Label(filters,text='Search').pack(side='left',padx=(0,5))
-        ttk.Entry(filters,textvariable=self.search,width=30).pack(side='left',padx=(0,8))
-        ttk.Button(filters,text='Clear Filters',command=lambda:(self.location.set('All Locations'),self.search.set(''))).pack(side='left')
         self.status = ttk.Label(self.root, text="Ready", anchor=tk.W, padding=(12,5))
         self.status.pack(side=tk.BOTTOM, fill=tk.X)
         self.panel=ScrollGrid(self.root,[(90,0),(365,1),(130,0),(80,0),(200,0),(200,0)])
         self.stable_grid=self.panel.body
         for col,title,span in [(0,'In Stock',1),(1,'Horse',1),(2,'Price',1),(3,'Status',1),(4,'Original Availability*',1),(5,'Remove Mission Lock',1)]:
             ttk.Label(self.panel.header,text=title,style='StableHeader.TLabel',anchor='w' if col==1 else 'center').grid(row=0,column=col,columnspan=span,sticky='nsew')
-        self._rows=[]; self._groups={}; self._unlock_checks={}
-        self.location.trace_add('write',self.filter_rows); self.search.trace_add('write',self.filter_rows)
-
-    def filter_rows(self,*_):
-        q=self.search.get().strip().casefold(); loc=self.location.get(); visible=set()
-        for sk, name, widgets in self._rows:
-            city=STABLE_HORSES[sk]['name'].split(' - ')[0] if sk!='7_' else 'Tumbleweed'
-            show=(loc=='All Locations' or loc==city) and q in name.casefold()
-            for w in widgets: w.grid() if show else w.grid_remove()
-            if show: visible.add(sk)
-        for sk,w in self._groups.items(): w.grid() if sk in visible else w.grid_remove()
-        self.panel.canvas.yview_moveto(0)
+        self._unlock_checks={}
 
     def load_catalog(self, catalog, shop_model=None):
         self.shop_model=shop_model
         self._unlock_vars.clear()
-        self._unlock_checks.clear(); self._rows.clear(); self._groups.clear()
+        self._unlock_checks.clear()
         self.editor.load_catalog(catalog)
         for w in self.stable_grid.winfo_children():
             w.destroy()
@@ -1904,11 +1891,9 @@ class StableManagerApp:
 
             header = ttk.Label(group, text=stable_name, style="StableGroup.TLabel")
             header.grid(row=row, column=0, columnspan=6, sticky="ew", pady=(2, 0))
-            self._groups[stable_key]=header
             row += 1
 
             for hh, (item_name, desc, price_dollars, chapter) in stable_horses.items():
-                before=set(group.winfo_children())
                 hh_upper = hh.upper()
                 horse_name = HASH_TO_NAME.get(hh_upper, desc)
                 in_ymt = hh_upper in self._by_hash
@@ -1968,7 +1953,6 @@ class StableManagerApp:
                     self._unlock_checks[(stable_key,hh)]=check
                 else:
                     ttk.Label(group,text='—',style='Stable.TLabel',foreground='#82766b').grid(row=row,column=5,pady=3)
-                self._rows.append((stable_key,horse_name,[w for w in group.winfo_children() if w not in before]))
 
                 if is_present:
                     total_present += 1
@@ -1976,7 +1960,7 @@ class StableManagerApp:
                 row += 1
 
         self.status.config(text=f"Loaded: {total_present}/{total_count} horses present  |  {len(self._unlock_vars)} eligible for Chapter 2  |  Checkbox sets Chapter 2 requirement; other game locks may remain." + ("  |  No late checks found: verify Vanilla backup." if not self._unlock_vars else ""))
-        self.filter_rows()
+        self.panel.canvas.yview_moveto(0)
 
     def horse_unlock(self,key,var):
         if key and self.shop_model: self.shop_model.set_unlock([key],var.get()); self.on_change()

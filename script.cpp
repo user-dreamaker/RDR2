@@ -1,5 +1,6 @@
 #include "script.h"
 
+#include <algorithm>
 #include <vector>
 #include <string>
 
@@ -36,6 +37,18 @@ static bool StableShopUiActive();
 static bool IsFaceCovered(Ped ped);
 static int SafeWorldGetAllPeds(int *arr, int n);
 static bool UnlockAllOutfits();
+
+namespace BlackwaterShops
+{
+	static void Tick();
+	static void Shutdown();
+}
+
+namespace StableUnlocker
+{
+	static void Tick();
+	static void Shutdown();
+}
 
 namespace Gunsmith
 {
@@ -74,6 +87,8 @@ BOOL APIENTRY DllMain(HMODULE hInstance, DWORD reason, LPVOID lpReserved)
 			Satchel_Restore();
 			Gunsmith::Shutdown();
 			Tailor::Shutdown();
+			StableUnlocker::Shutdown();
+			BlackwaterShops::Shutdown();
 		}
 		SniperHook_Shutdown();
 		scriptUnregister(hInstance);
@@ -115,6 +130,7 @@ int g_autoRename = 0;
 int g_blanketRemover = 0;
 static bool g_gunsmithUnlocker = false;
 static bool g_tailorUnlocker = false;
+static bool g_stableUnlocker = false;
 
 int g_perfectHorses = 1;
 int g_perfectHorsesHealth = 6;
@@ -988,11 +1004,6 @@ static bool Satchel_SupportedBuild()
 		Satchel_CheckSchema(game, 0x39D9AC0, 0x0B32DDE5, 1, 0xAC2F285C, kSatchelRuleTag, 0x070B);
 }
 
-static void Satchel_Log(const string &message)
-{
-	OutputDebugStringA(("[Dreamaker Satchel] " + message + "\n").c_str());
-}
-
 static uint32_t Satchel_ItemHash(const string &key)
 {
 	if (key.size() >= 2 && key[0] == '0' && (key[1] == 'x' || key[1] == 'X'))
@@ -1052,12 +1063,12 @@ static void Satchel_LoadConfig(const string &iniPath)
 	bool globalSeen = false;
 	std::ifstream in(iniPath, std::ios::binary);
 	bool active = false;
-	unsigned lineNumber = 0;
+	bool firstLine = true;
 	string line;
 	while (std::getline(in, line))
 	{
-		++lineNumber;
-		if (lineNumber == 1 && line.compare(0, 3, "\xEF\xBB\xBF") == 0) line.erase(0, 3);
+		if (firstLine && line.compare(0, 3, "\xEF\xBB\xBF") == 0) line.erase(0, 3);
+		firstLine = false;
 		const size_t comment = line.find_first_of(";#");
 		if (comment != string::npos) line.erase(comment);
 		line = Trim(line);
@@ -1075,35 +1086,21 @@ static void Satchel_LoadConfig(const string &iniPath)
 		{
 			SatchelLimits limits;
 			if (globalSeen)
-			{
 				globalLimits = SatchelLimits{};
-				Satchel_Log("Duplicate INI key: Carrying_Capacity");
-			}
 			else if (separator != string::npos && Satchel_ParseLimits(line.substr(separator + 1), limits))
 				globalLimits = limits;
-			else
-				Satchel_Log("Invalid INI limits: Carrying_Capacity");
 			globalSeen = true;
 			continue;
 		}
 		const uint32_t hash = separator == string::npos ? 0 : Satchel_ItemHash(key);
-		if (!hash)
-		{
-			Satchel_Log("Invalid INI key at line " + to_string(lineNumber));
-			continue;
-		}
+		if (!hash) continue;
 		if (!seen.insert(hash).second)
 		{
 			settings.erase(hash);
-			Satchel_Log("Duplicate INI item: " + key);
 			continue;
 		}
 		SatchelLimits limits;
-		if (!Satchel_ParseLimits(line.substr(separator + 1), limits))
-		{
-			Satchel_Log("Invalid INI limits: " + key);
-			continue;
-		}
+		if (!Satchel_ParseLimits(line.substr(separator + 1), limits)) continue;
 		settings.emplace(hash, SatchelSetting{key, limits, false});
 	}
 	if (in.bad()) return;
@@ -1432,11 +1429,7 @@ static void Satchel_StartScan()
 	g_satchelGlobalResolved.clear();
 	g_satchelPendingTrim.clear();
 	if (!Satchel_HasGlobalLimits() && g_satchelSettings.empty()) return;
-	if (!Satchel_SupportedBuild())
-	{
-		Satchel_Log("Item catalogue layout not recognized.");
-		return;
-	}
+	if (!Satchel_SupportedBuild()) return;
 
 	auto *scan = new (std::nothrow) SatchelScan{};
 	if (!scan) return;
@@ -1470,7 +1463,6 @@ static bool Satchel_StartDiscovery(SatchelScan &scan)
 		scan.workerStarted = false;
 		InterlockedExchange(&scan.references, 1);
 		FreeLibrary(scan.module);
-		Satchel_Log("Could not start item discovery.");
 		return false;
 	}
 	CloseHandle(worker);
@@ -1699,9 +1691,6 @@ static void Satchel_Tick()
 		g_satchelScanRequested = true;
 		g_satchelNextPoll = now + 2000;
 	}
-	Satchel_Log("Items verified: " + to_string(verified) +
-		"; items modified: " + to_string(g_satchelEdits.size()) +
-		"; configured items not verified: " + to_string(g_satchelRemaining));
 }
 
 static void LoadConfig()
@@ -1710,6 +1699,7 @@ static void LoadConfig()
 	Satchel_LoadConfig(iniPath);
 	g_gunsmithUnlocker = GetPrivateProfileIntA("Config", "Gunsmith_Unlocker", 0, iniPath.c_str()) == 1;
 	g_tailorUnlocker = GetPrivateProfileIntA("Config", "Tailor_Unlocker", 0, iniPath.c_str()) == 1;
+	g_stableUnlocker = GetPrivateProfileIntA("Config", "Stable_Unlocker", 0, iniPath.c_str()) == 1;
 
 	if (GetFileAttributesA(iniPath.c_str()) == INVALID_FILE_ATTRIBUTES)
 		return;
@@ -3984,6 +3974,8 @@ void main()
 		Satchel_Tick();
 		Gunsmith::Tick();
 		Tailor::Tick();
+		StableUnlocker::Tick();
+		BlackwaterShops::Tick();
 
 		WAIT(0);
 	}
@@ -5663,10 +5655,7 @@ static bool SaveOnlineHorseMapping(SavedOnlineHorse entry)
 	const string value = StallBreedAndCoat(entry.model) + " | " + EncodeStallName(entry.name);
 	const string ini = GetIniPath();
 	if (!WritePrivateProfileStringA(kOnlineHorseSection, key.c_str(), value.c_str(), ini.c_str()))
-	{
-		OutputDebugStringA("[Dreamaker] Could not save online horse mapping in the INI.\n");
 		return false;
-	}
 	for (auto it = g_savedOnlineHorses.begin(); it != g_savedOnlineHorses.end();)
 	{
 		if (SameStallRecord(*it, entry)) it = g_savedOnlineHorses.erase(it);
@@ -7241,8 +7230,8 @@ static bool IsFaceCovered(Ped ped)
 	{
 		for (int i = 0; i < numComponents; i++)
 		{
-			DWORD out1 = 0, out2 = 0;
-			Any shopItemHash = PED::_0x77BA37622E22023B(ped, i, FALSE, &out1, &out2);
+			Any out1[16] = {}, out2[16] = {};
+			Any shopItemHash = PED::_0x77BA37622E22023B(ped, i, FALSE, out1, out2);
 			if (shopItemHash == 0) continue;
 			for (size_t j = 0; j < sizeof(kMaskItemHashes) / sizeof(kMaskItemHashes[0]); j++)
 				if ((DWORD)shopItemHash == kMaskItemHashes[j]) return true;
@@ -8083,11 +8072,7 @@ namespace StoryHorseRename
 		checked = program;
 
 		BonusPriceCall hits[2][2] = {};
-		if (!FindBonusPriceCalls(code, hits))
-		{
-			OutputDebugStringA("[Dreamaker] Bonus horse price bytecode not recognized.\n");
-			return;
-		}
+		if (!FindBonusPriceCalls(code, hits)) return;
 
 		for (unsigned horse = 0; horse < 2; ++horse)
 		{
@@ -8101,7 +8086,6 @@ namespace StoryHorseRename
 			if (changed == 2) continue;
 			while (changed > 0)
 				WritePriceMultiplier(pages.data(), size, hits[horse][--changed], true);
-			OutputDebugStringA("[Dreamaker] Could not apply bonus horse price.\n");
 		}
 	}
 
@@ -8227,6 +8211,960 @@ namespace ShopScript
 		DWORD ignored = 0;
 		VirtualProtect(slot, sizeof(*slot), protection, &ignored);
 		return previous == reinterpret_cast<void *>(from);
+	}
+
+	struct PricePatch
+	{
+		uint8_t *address = nullptr;
+		size_t size = 0;
+		uint8_t original[8] = {};
+		uint8_t replacement[8] = {};
+	};
+
+	struct PriceHook
+	{
+		scrNativeHandler s_round = nullptr;
+		scrNativeHandler *s_roundSlot = nullptr;
+		PricePatch s_price;
+		bool s_multiplierFirst = false;
+
+		bool Round(scrNativeCallContext *ctx, uint32_t &item) const
+		{
+			if (ctx->m_ArgCount != 3)
+			{
+				s_round(ctx);
+				return false;
+			}
+
+			const int32_t base = ctx->GetArg<int32_t>(s_multiplierFirst ? 1 : 0);
+			const float multiplier = ctx->GetArg<float>(s_multiplierFirst ? 0 : 1);
+			item = ctx->GetArg<uint32_t>(2);
+			const float total = static_cast<float>(base) * multiplier;
+			uint64_t arg = 0;
+			memcpy(&arg, &total, sizeof(total));
+			scrNativeCallContext round = {};
+			round.m_ReturnValue = ctx->m_ReturnValue;
+			round.m_ArgCount = 1;
+			round.m_Args = &arg;
+			s_round(&round);
+			return true;
+		}
+
+		bool FindPricePatch(const vector<uint8_t> &code, const vector<scrNativeHandler> &entries,
+			PricePatch &patch, uint32_t &offset, size_t &nativeIndex, bool &multiplierFirst, bool strict)
+		{
+			bool found = false;
+			for (uint32_t pos = 0; pos + 22 <= code.size(); ++pos)
+			{
+				const auto *p = code.data() + pos;
+				if (p[0] != 0x66 || p[1] != 0 || p[2] != 0x37 ||
+					StoryHorseRename::ReadOperand(p + 3) != ShopScript::kShopCost)
+					continue;
+				unsigned call = 7;
+				if (p[call] == 0x6F && p[call + 1] == 1 && p[call + 2] == 0)
+					call += 3;
+				else
+				{
+					if (p[call] == 0x09) ++call;
+					else if (!strict && p[call] == 0x6D && p[call + 1] == 1) call += 2;
+					else continue;
+
+					if (p[call] == 0x2F) ++call;
+					else if (!strict && p[call] == 0x6D && p[call + 1] == 0) call += 2;
+					else continue;
+				}
+				if (p[call] != 0x66 || p[call + 1] != 1 || p[call + 2] != 0x39) continue;
+				call += 2;
+				const uint32_t target = uint32_t(p[call + 1]) | (uint32_t(p[call + 2]) << 8) |
+					(uint32_t(p[call + 3]) << 16);
+				if (target + 2 > code.size() || code[target] != 0x22 || code[target + 1] != 5)
+					continue;
+				unsigned start = call + 4;
+				if (pos + start + 8 > code.size() || p[start] != 0x36) continue;
+				const bool first = p[start + 1] == 0x24;
+				if (first && (pos < 2 || p[-2] != 0x66)) continue;
+				if (!first && (p[start + 1] != 0x66 || p[start + 3] != 0x24)) continue;
+				const uint8_t multiplierSlot = first ? p[-1] : p[start + 2];
+				if (strict ? multiplierSlot != 4 : (multiplierSlot < 4 || multiplierSlot > 6)) continue;
+				const unsigned native = start + (first ? 2 : 4);
+				if (p[native] != 0x03 || p[native + 1] != 5) continue;
+				const size_t le = p[native + 2] | (size_t(p[native + 3]) << 8);
+				const size_t be = p[native + 3] | (size_t(p[native + 2]) << 8);
+				const size_t index = le < entries.size() && entries[le] == s_round ? le : be;
+				if (index >= entries.size() || entries[index] != s_round) continue;
+
+				unsigned end = native + 4;
+				if (pos + end + 7 > code.size()) continue;
+				if (p[end] == 0x67 && p[end + 2] == 0x66 && p[end + 1] == p[end + 3]) end += 4;
+				if (p[end] != 0x50 || p[end + 1] != 2 || p[end + 2] != 1) continue;
+				if (found) return false;
+
+				patch.size = native + 4 - start;
+				memcpy(patch.original, p + start, patch.size);
+				memcpy(patch.replacement, patch.original, patch.size);
+				patch.replacement[0] = 0x66;
+				patch.replacement[1] = first ? 0 : p[start + 2];
+				if (!first)
+				{
+					patch.replacement[2] = 0x66;
+					patch.replacement[3] = 0;
+				}
+				patch.replacement[native + 1 - start] = 13;
+				offset = pos + start;
+				nativeIndex = index;
+				multiplierFirst = first;
+				found = true;
+			}
+			return found;
+		}
+
+		static bool WritePricePatch(const PricePatch &patch, bool restore)
+		{
+			const uint8_t *from = restore ? patch.replacement : patch.original;
+			const uint8_t *to = restore ? patch.original : patch.replacement;
+			uint8_t current[8] = {};
+			if (!Satchel_Read(reinterpret_cast<uintptr_t>(patch.address), current, patch.size)) return false;
+			if (memcmp(current, to, patch.size) == 0) return true;
+			if (memcmp(current, from, patch.size) != 0) return false;
+			DWORD protect = 0, ignored = 0;
+			if (!VirtualProtect(patch.address, patch.size, PAGE_READWRITE, &protect)) return false;
+			memcpy(patch.address, to, patch.size);
+			VirtualProtect(patch.address, patch.size, protect, &ignored);
+			return true;
+		}
+
+		void Install(uintptr_t program, scrNativeHandler *table,
+			const vector<scrNativeHandler> &entries, scrNativeHandler replacement, bool strict)
+		{
+			uintptr_t pageTable = 0;
+			uint32_t size = 0;
+			if (!s_round || !Satchel_Read(program + 0x10, pageTable) || !pageTable ||
+				!Satchel_Read(program + 0x1C, size) || size < 0x1000 || size > 0x400000)
+				return;
+
+			vector<uint8_t *> pages((size + 0x3FFF) >> 14);
+			if (!Satchel_Read(pageTable, pages.data(), pages.size() * sizeof(pages[0]))) return;
+			vector<uint8_t> code(size);
+			for (size_t i = 0; i < pages.size(); ++i)
+			{
+				const size_t offset = i << 14;
+				const size_t length = size - offset < 0x4000 ? size - offset : 0x4000;
+				if (!pages[i] || !Satchel_Read(reinterpret_cast<uintptr_t>(pages[i]), code.data() + offset, length))
+					return;
+			}
+
+			PricePatch patch = {};
+			uint32_t offset = 0;
+			size_t index = 0;
+			bool first = false;
+			if (!FindPricePatch(code, entries, patch, offset, index, first, strict) ||
+				(offset & 0x3FFF) + patch.size > 0x4000)
+				return;
+
+			patch.address = StoryHorseRename::CodePtr(pages.data(), size, offset);
+			if (!patch.address || !ShopScript::ExchangeSlot(&table[index], s_round, replacement)) return;
+			s_roundSlot = &table[index];
+			s_multiplierFirst = first;
+			if (WritePricePatch(patch, false)) s_price = patch;
+			else if (ShopScript::ExchangeSlot(s_roundSlot, replacement, s_round))
+				s_roundSlot = nullptr;
+		}
+
+		bool Restore(bool live, scrNativeHandler replacement)
+		{
+			if (live)
+			{
+				if (s_price.address && !WritePricePatch(s_price, true)) return false;
+				s_price = {};
+				if (s_roundSlot)
+				{
+					scrNativeHandler current = nullptr;
+					if (!Satchel_Read(reinterpret_cast<uintptr_t>(s_roundSlot), current) ||
+						(current == replacement && !ShopScript::ExchangeSlot(s_roundSlot, current, s_round)))
+						return false;
+				}
+			}
+			s_price = {};
+			s_roundSlot = nullptr;
+			return true;
+		}
+	};
+}
+
+namespace BlackwaterShops
+{
+	using StoryHorseRename::GetScrProgramFn;
+
+	static constexpr uint32_t kShortUpdate = joaat_hash("short_update");
+	static constexpr uint32_t kLongUpdate = joaat_hash("long_update");
+	static constexpr uint8_t kStableId = 13;
+	static constexpr uint8_t kTailorId = 17;
+	static constexpr uint32_t kStableShop = joaat_hash("shop_horse_shop_sp");
+	static constexpr uint32_t kTailorShop = joaat_hash("shop_tailor");
+
+	enum Opcode : uint8_t
+	{
+		PushZero = 0x2F,
+		PushOne = 0x09,
+		PushByte = 0x6D,
+		Native = 0x03,
+		Enter = 0x22,
+		Leave = 0x50,
+		LoadLocal = 0x66,
+		Call = 0x39,
+		JumpIfFalse = 0x8B,
+		JumpIfEqual = 0x72,
+		Nop = 0x13,
+	};
+
+	struct StableGate
+	{
+		uint32_t offset;
+		uint32_t stablesIntroduced;
+		uint32_t epilogueCompleted;
+		uint32_t epilogueActive;
+	};
+
+	static constexpr StableGate kShortStableGate = {0xD275, 0x10C35, 0x242BF, 0x106C1};
+	static constexpr StableGate kLongStableGate = {0x5F351, 0x1EE1C, 0x66E7, 0x66BB};
+	static constexpr uint32_t kStableGateSize = 0x52;
+
+	struct ScriptPatch
+	{
+		uint32_t offset = 0;
+		vector<uint8_t> original;
+		vector<uint8_t> replacement;
+
+		static uint8_t *Address(uintptr_t program, uint32_t offset, size_t length)
+		{
+			uintptr_t pages = 0;
+			uint32_t codeSize = 0;
+			uint8_t *page = nullptr;
+			const uint32_t pageOffset = offset & 0x3FFF;
+			if (!program || !Satchel_Read(program + 0x1C, codeSize) || offset >= codeSize ||
+				length > codeSize - offset || length > 0x4000 - pageOffset ||
+				!Satchel_Read(program + 0x10, pages) || !pages ||
+				!Satchel_Read(pages + (offset >> 14) * sizeof(page), page) || !page)
+				return nullptr;
+			return page + pageOffset;
+		}
+
+		static bool Write(uint8_t *address, const vector<uint8_t> &bytes)
+		{
+			DWORD protection = 0;
+			if (!VirtualProtect(address, bytes.size(), PAGE_READWRITE, &protection)) return false;
+			memcpy(address, bytes.data(), bytes.size());
+			DWORD ignored = 0;
+			VirtualProtect(address, bytes.size(), protection, &ignored);
+			return true;
+		}
+
+		bool Install(uintptr_t program, uint32_t at, const vector<uint8_t> &bytes)
+		{
+			uint8_t *address = Address(program, at, bytes.size());
+			vector<uint8_t> previous(bytes.size());
+			if (!address || !Satchel_Read(reinterpret_cast<uintptr_t>(address), previous.data(), previous.size()) ||
+				!Write(address, bytes))
+				return false;
+
+			offset = at;
+			original.swap(previous);
+			replacement = bytes;
+			return true;
+		}
+
+		bool Restore(uintptr_t program)
+		{
+			if (original.empty()) return true;
+			if (program)
+			{
+				uint8_t *address = Address(program, offset, replacement.size());
+				vector<uint8_t> current(replacement.size());
+				if (!address || !Satchel_Read(reinterpret_cast<uintptr_t>(address), current.data(), current.size()))
+					return false;
+				if (current == replacement && !Write(address, original)) return false;
+			}
+			original.clear();
+			replacement.clear();
+			return true;
+		}
+	};
+
+	struct ProgramState
+	{
+		uintptr_t program = 0;
+		scrNativeHandler *table = nullptr;
+		scrNativeHandler *frameCountSlot = nullptr;
+		ScriptPatch stableGate;
+		ScriptPatch mapGate;
+		ScriptPatch promptGate;
+		scrNativeHandler *promptSlot = nullptr;
+		scrNativeHandler promptHandler = nullptr;
+		vector<ScriptPatch> accessGates;
+		scrNativeHandler accessHandler = nullptr;
+		bool checkedAccess = false;
+		bool checkedStable = false;
+		bool checkedMap = false;
+	};
+
+	static ProgramState s_short;
+	static ProgramState s_long;
+	static ProgramState s_tailorShop;
+	static ProgramState s_stableShop;
+	static GetScrProgramFn s_getProgram = nullptr;
+	static scrNativeHandler s_frameCount = nullptr;
+	static bool s_story = false;
+	static bool s_promptReady = false;
+
+	static void AppendCall(vector<uint8_t> &code, uint32_t target)
+	{
+		code.insert(code.end(), {Call, uint8_t(target), uint8_t(target >> 8), uint8_t(target >> 16)});
+	}
+
+	static size_t AppendJump(vector<uint8_t> &code, Opcode opcode)
+	{
+		code.insert(code.end(), {opcode, 0, 0});
+		return code.size() - 3;
+	}
+
+	static void SetJump(vector<uint8_t> &code, size_t from, size_t to)
+	{
+		const uint16_t delta = static_cast<uint16_t>(to - (from + 3));
+		code[from + 1] = uint8_t(delta);
+		code[from + 2] = uint8_t(delta >> 8);
+	}
+
+	static void AppendReturn(vector<uint8_t> &code, bool value, uint8_t arguments)
+	{
+		code.insert(code.end(), {value ? PushOne : PushZero, Leave, arguments, 1});
+	}
+
+	static bool MatchesCall(const uint8_t *at, uint32_t target)
+	{
+		return at[0] == Call && at[1] == uint8_t(target) &&
+			at[2] == uint8_t(target >> 8) && at[3] == uint8_t(target >> 16);
+	}
+
+	static bool InstallStableGate(ProgramState &state, const StableGate &gate)
+	{
+		const uint8_t *address = ScriptPatch::Address(state.program, gate.offset, kStableGateSize + 1);
+		uint8_t original[kStableGateSize + 1] = {};
+		if (!address || !Satchel_Read(reinterpret_cast<uintptr_t>(address), original, sizeof(original)) ||
+			original[0] != Enter || original[1] != 1 || original[kStableGateSize] != Enter ||
+			original[kStableGateSize - 3] != Leave || original[kStableGateSize - 2] != 1 ||
+			original[kStableGateSize - 1] != 1)
+			return false;
+
+		const size_t body = 5 + original[4];
+		if (body >= kStableGateSize) return false;
+		const uint8_t constants[] = {30, 15, 15};
+		const uint32_t calls[] = {gate.stablesIntroduced, gate.epilogueCompleted, gate.epilogueActive};
+		size_t matched = 0;
+		for (size_t i = body; i + 6 <= kStableGateSize && matched < 3; ++i)
+			if (original[i] == PushByte && original[i + 1] == constants[matched] &&
+				MatchesCall(original + i + 2, calls[matched]))
+				++matched;
+		if (matched != 3) return false;
+
+		vector<uint8_t> code;
+		code.insert(code.end(), {PushByte, 30});
+		AppendCall(code, gate.stablesIntroduced);
+		const size_t beforeIntroduction = AppendJump(code, JumpIfFalse);
+		const uint8_t earlyStables[] = {76, 63, 35, kStableId};
+		size_t earlyAccess[_countof(earlyStables)] = {};
+		for (size_t i = 0; i < _countof(earlyStables); ++i)
+		{
+			code.insert(code.end(), {LoadLocal, 0, PushByte, earlyStables[i]});
+			earlyAccess[i] = AppendJump(code, JumpIfEqual);
+		}
+		code.insert(code.end(), {PushByte, 15});
+		AppendCall(code, gate.epilogueCompleted);
+		const size_t checkActive = AppendJump(code, JumpIfFalse);
+		AppendReturn(code, true, 1);
+		SetJump(code, checkActive, code.size());
+		code.insert(code.end(), {PushByte, 15});
+		AppendCall(code, gate.epilogueActive);
+		code.insert(code.end(), {Leave, 1, 1});
+		const size_t deny = code.size();
+		AppendReturn(code, false, 1);
+		const size_t allow = code.size();
+		AppendReturn(code, true, 1);
+		SetJump(code, beforeIntroduction, deny);
+		for (size_t jump : earlyAccess) SetJump(code, jump, allow);
+		if (code.size() > kStableGateSize - body) return false;
+		code.resize(kStableGateSize - body, Nop);
+		return state.stableGate.Install(state.program, gate.offset + static_cast<uint32_t>(body), code);
+	}
+
+	static constexpr int kBlackwaterTown = 38;
+	static constexpr int kTownFlags = 23118 + 1;
+	static constexpr int kCurrentTown = 1894899 + 2;
+	static constexpr int kLawState = 1935630;
+	static constexpr uint32_t kTownLockdown = 1u << 25;
+	static constexpr uint32_t kStoryRestriction = 1u << 24;
+	static constexpr uint32_t kBlackwaterMainGameLaw = joaat_hash("LAW_REGION_BLACKWATER_MAINGAME");
+	static constexpr int kStableType = 9;
+	static constexpr int kTailorType = 7;
+
+	static uint32_t ReadGlobal(int index, uint32_t fallback = 0)
+	{
+		uint32_t value = 0;
+		return RdG(index, value) ? value : fallback;
+	}
+
+	static bool TownLocked(uint32_t town)
+	{
+		return town < 150 && (ReadGlobal(kTownFlags + static_cast<int>(town) * 11) & kTownLockdown) != 0;
+	}
+
+	static bool IsEarlyBlackwater()
+	{
+		return s_story && ReadGlobal(40 + 39) == joaat_hash("Player_Zero") &&
+			((ReadGlobal(kTownFlags + kBlackwaterTown * 11) & (kTownLockdown | kStoryRestriction)) != 0 ||
+				ReadGlobal(kLawState + 26) == kBlackwaterMainGameLaw);
+	}
+
+	static bool ShopEnabled(uint32_t shop)
+	{
+		return (shop == kStableId && g_stableUnlocker) || (shop == kTailorId && g_tailorUnlocker);
+	}
+
+	static uint32_t ShopForType(int type)
+	{
+		return ReadGlobal(1914319 + 3 + 1 + type * 446 + 10, UINT32_MAX);
+	}
+
+	static bool LawBlocksShop(uint32_t shop, bool includeWitnesses)
+	{
+		const bool incident = ReadGlobal(kLawState + 18) != 0;
+		const bool registeredCrime = static_cast<int32_t>(ReadGlobal(kLawState + 20, UINT32_MAX)) >= 0;
+		const bool witnesses = includeWitnesses && ReadGlobal(kLawState + 13) != 0;
+		if (ShopEnabled(shop) && IsEarlyBlackwater() && ReadGlobal(kCurrentTown) == kBlackwaterTown &&
+			!registeredCrime && !witnesses && ReadGlobal(kLawState + 26) == kBlackwaterMainGameLaw)
+			return false;
+		return incident || registeredCrime || witnesses;
+	}
+
+	static void WriteResult(scrNativeCallContext *ctx, bool value)
+	{
+		*static_cast<uint32_t *>(ctx->m_ReturnValue) = value ? 1u : 0u;
+	}
+
+	template<int Type>
+	static void ShopFrameCount(scrNativeCallContext *ctx)
+	{
+		if (ctx->m_ArgCount == 4)
+		{
+			WriteResult(ctx, LawBlocksShop(ShopForType(Type), ctx->m_Args[1] != 0));
+			return;
+		}
+		s_frameCount(ctx);
+	}
+
+	static void TownFrameCount(scrNativeCallContext *ctx)
+	{
+		if (ctx->m_ArgCount == 1)
+		{
+			const uint32_t town = static_cast<uint32_t>(ctx->m_Args[0]);
+			WriteResult(ctx, TownLocked(town) && !(town == kBlackwaterTown && g_stableUnlocker && IsEarlyBlackwater()));
+			return;
+		}
+		if (ctx->m_ArgCount == 3)
+		{
+			WriteResult(ctx, LawBlocksShop(static_cast<uint32_t>(ctx->m_Args[1]), true));
+			return;
+		}
+		s_frameCount(ctx);
+	}
+
+	static bool FindNativeSlot(ProgramState &state, uint32_t count, uint64_t hash,
+		scrNativeHandler &original, size_t &index)
+	{
+		static const auto lookup = ResolveNativeHandlerLookup();
+		if (!lookup) return false;
+		const auto handler = lookup(hash);
+		if (!handler) return false;
+		vector<scrNativeHandler> handlers(count);
+		if (!Satchel_Read(reinterpret_cast<uintptr_t>(state.table), handlers.data(),
+			handlers.size() * sizeof(handlers[0])))
+			return false;
+		const auto it = find(handlers.begin(), handlers.end(), handler);
+		if (it == handlers.end() || find(it + 1, handlers.end(), handler) != handlers.end())
+			return false;
+		index = static_cast<size_t>(it - handlers.begin());
+		original = handler;
+		return true;
+	}
+
+	static void AppendNative(vector<uint8_t> &code, uint8_t argc, size_t index)
+	{
+		code.insert(code.end(), {Native, uint8_t((argc << 2) | 1), uint8_t(index >> 8), uint8_t(index)});
+	}
+
+	struct AccessSite
+	{
+		uint32_t begin;
+		uint32_t end;
+		uint32_t call;
+		uint8_t args;
+	};
+
+	static constexpr AccessSite kTownSites[] = {
+		{0x33DC8, 0x340A3, 0x1ECED, 1},
+		{0x6202B, 0x6218B, 0x5CD5, 3},
+	};
+
+	static constexpr AccessSite kTailorSites[] = {
+		{0x3F33, 0x4012, 0xDCF1, 4},
+		{0x11899, 0x11954, 0xDCF1, 4},
+		{0x1E398, 0x1E4B8, 0xDCF1, 4},
+		{0x1F6D1, 0x1F963, 0xDCF1, 4},
+		{0x2C192, 0x2C2F2, 0xDCF1, 4},
+	};
+
+	static constexpr AccessSite kStableSites[] = {
+		{0x3FA1, 0x4082, 0xE5B1, 4},
+		{0x5018, 0x5151, 0xE5B1, 4},
+		{0x15241, 0x152D1, 0xE5B1, 4},
+		{0x2204C, 0x2216C, 0xE5B1, 4},
+		{0x23385, 0x23617, 0xE5B1, 4},
+		{0x29FFF, 0x2A29D, 0xE5B1, 4},
+		{0x364D2, 0x36632, 0xE5B1, 4},
+	};
+
+	static bool PrepareAccessPatch(uintptr_t program, const AccessSite &site, size_t index,
+		uint32_t &offset, vector<uint8_t> &patch)
+	{
+		vector<uint8_t> code(site.end - site.begin);
+		for (size_t copied = 0; copied < code.size();)
+		{
+			const uint32_t position = site.begin + static_cast<uint32_t>(copied);
+			const size_t length = (std::min)(code.size() - copied, size_t(0x4000 - (position & 0x3FFF)));
+			const auto *address = ScriptPatch::Address(program, position, length);
+			if (!address || !Satchel_Read(reinterpret_cast<uintptr_t>(address), code.data() + copied, length))
+				return false;
+			copied += length;
+		}
+		if (code[0] != Enter) return false;
+
+		for (size_t i = 5 + code[4]; i + 4 <= code.size(); ++i)
+		{
+			if (!MatchesCall(code.data() + i, site.call)) continue;
+			if (site.args == 1)
+			{
+				if (i < 6 || code[i - 6] != LoadLocal || code[i - 5] != 0 ||
+					!MatchesCall(code.data() + i - 4, 0x32BED))
+					continue;
+			}
+			else
+			{
+				if (i < 3 || (code[i - 3] != PushOne && code[i - 3] != PushZero) ||
+					code[i - 2] != PushZero || code[i - 1] != PushOne)
+					continue;
+			}
+			if (offset) return false;
+			offset = site.begin + static_cast<uint32_t>(i);
+			if (site.args == 3)
+			{
+				offset -= 3;
+				patch = {LoadLocal, 1, PushOne};
+			}
+			AppendNative(patch, site.args, index);
+		}
+		return offset != 0;
+	}
+
+	template<size_t N>
+	static bool InstallAccessGates(ProgramState &state, uint32_t count, const AccessSite (&sites)[N],
+		scrNativeHandler handler)
+	{
+		size_t index = 0;
+		if (!FindNativeSlot(state, count, 0x77DFA958FCF100C1ull, s_frameCount, index)) return false;
+		auto *slot = state.table + index;
+
+		struct PendingPatch { uint32_t offset = 0; vector<uint8_t> code; };
+		vector<PendingPatch> pending;
+		for (const auto &site : sites)
+		{
+			PendingPatch patch;
+			if (PrepareAccessPatch(state.program, site, index, patch.offset, patch.code))
+				pending.push_back(std::move(patch));
+		}
+		if (pending.empty() || !ShopScript::ExchangeSlot(slot, s_frameCount, handler)) return false;
+		state.accessHandler = handler;
+		state.frameCountSlot = slot;
+		state.accessGates.reserve(pending.size());
+		for (auto &patch : pending)
+		{
+			ScriptPatch applied;
+			if (applied.Install(state.program, patch.offset, patch.code))
+				state.accessGates.push_back(std::move(applied));
+		}
+		return !state.accessGates.empty();
+	}
+
+	static bool HideArthurShop(uint32_t shop, bool arthur, bool stable, bool tailor)
+	{
+		return arthur && shop >= 6 && shop <= 17 &&
+			!(shop == kStableId && stable) && !(shop == kTailorId && tailor);
+	}
+
+	static void FrameCountOrShopVisibility(scrNativeCallContext *ctx)
+	{
+		if (ctx->m_ArgCount != 2)
+		{
+			s_frameCount(ctx);
+			return;
+		}
+		const uint32_t shop = static_cast<uint32_t>(ctx->m_Args[1]);
+		const bool arthur = static_cast<uint32_t>(ctx->m_Args[0]) != 0;
+		const bool stable = s_story && g_stableUnlocker && !s_short.stableGate.original.empty() &&
+			!s_long.stableGate.original.empty();
+		const bool tailor = s_story && g_tailorUnlocker;
+		*static_cast<uint32_t *>(ctx->m_ReturnValue) = HideArthurShop(shop, arthur, stable, tailor) ? 1u : 0u;
+	}
+
+	static constexpr int kShopPromptEnabled = 1914319 + 17374;
+	static scrNativeHandler s_isBitSet = nullptr;
+
+	template<int Type>
+	static void ShopPromptOrIsBitSet(scrNativeCallContext *ctx)
+	{
+		if (ctx->m_ArgCount != 0)
+		{
+			s_isBitSet(ctx);
+			return;
+		}
+		const auto shop = ShopForType(Type);
+		const bool enable = ReadGlobal(kShopPromptEnabled) != 0 ||
+			(s_promptReady && LawBlocksShop(UINT32_MAX, true) && !LawBlocksShop(shop, true));
+		WriteResult(ctx, enable);
+	}
+
+	template<int Type>
+	static void InstallPromptGate(ProgramState &state, uint32_t count, uint32_t function)
+	{
+		uint8_t header[5] = {};
+		const auto *entry = ScriptPatch::Address(state.program, function, sizeof(header));
+		if (!entry || !Satchel_Read(reinterpret_cast<uintptr_t>(entry), header, sizeof(header)) ||
+			header[0] != Enter || header[1] != 0)
+			return;
+		const uint32_t body = function + 5 + header[4];
+		uint8_t original[7] = {};
+		const auto *address = ScriptPatch::Address(state.program, body, sizeof(original));
+		const uint8_t expected[] = {0x85, uint8_t(kShopPromptEnabled), uint8_t(kShopPromptEnabled >> 8),
+			uint8_t(kShopPromptEnabled >> 16), Leave, 0, 1};
+		if (!address || !Satchel_Read(reinterpret_cast<uintptr_t>(address), original, sizeof(original)) ||
+			memcmp(original, expected, sizeof(expected)))
+			return;
+		size_t index = 0;
+		if (!FindNativeSlot(state, count, 0x4ED6CFDFE8D4131Aull, s_isBitSet, index)) return;
+		vector<uint8_t> patch;
+		AppendNative(patch, 0, index);
+		auto *slot = state.table + index;
+		if (!ShopScript::ExchangeSlot(slot, s_isBitSet, ShopPromptOrIsBitSet<Type>)) return;
+		state.promptSlot = slot;
+		state.promptHandler = ShopPromptOrIsBitSet<Type>;
+		state.promptGate.Install(state.program, body, patch);
+	}
+
+	template<size_t N>
+	static void OpenShopDoors(uint32_t shop, int type, const uint32_t (&doors)[N])
+	{
+		const int record = 1914319 + 4 + type * 446;
+		const int closure = 1914319 + 19002 + static_cast<int>(shop) * 3;
+		if (!ShopEnabled(shop) || ShopForType(type) != shop || ReadGlobal(record + 3) != 1 ||
+			ReadGlobal(closure, UINT32_MAX) || ReadGlobal(closure + 1, UINT32_MAX))
+			return;
+
+		for (uint32_t door : doors)
+		{
+			if (!OBJECT::_DOES_DOOR_EXIST(door)) continue;
+			const int state = OBJECT::_0x160AA1B32F6139B8(door);
+			if (state == 1 || state == 2) OBJECT::_SET_DOOR_ACCELERATION_LIMIT(door, 0);
+		}
+	}
+
+	static bool CanUnlockTailorDoor(float x, float y, float z, int hour)
+	{
+		const float dx = x - (-757.4f);
+		const float dy = y - (-1290.22f);
+		const float dz = z - 42.84f;
+		return dx * dx + dy * dy <= 36.0f && dz * dz <= 9.0f &&
+			hour >= 6 && hour < 24;
+	}
+
+	static void RestoreBlackwaterTailor()
+	{
+		static constexpr int shopRecord = 1914319 + 4 + kTailorType * 446;
+		static constexpr int tailorIndex = 521;
+		static constexpr int characterRecord = 1895087 + 1 + tailorIndex * 3;
+		static constexpr uint32_t tailorHash = joaat_hash("blw_tailor");
+		const uint32_t assignedIndex = ReadGlobal(shopRecord + 21, UINT32_MAX);
+		if (ShopForType(kTailorType) != kTailorId ||
+			(assignedIndex != tailorIndex && assignedIndex != UINT32_MAX) ||
+			ReadGlobal(characterRecord) != tailorHash)
+			return;
+
+		auto character = ReadGlobal(characterRecord + 1);
+		if (STORYPED::_0x800DF3FC913355F3(character))
+		{
+			if (STORYPED::_0xEB98B38CA60742D7(character)) return;
+			if (assignedIndex == tailorIndex &&
+				ENTITY::DOES_ENTITY_EXIST(STORYPED::_0x31C70A716CAE1FEE(character)))
+				return;
+		}
+
+		static DWORD lastAttempt = 0;
+		const DWORD now = GetTickCount();
+		if (now - lastAttempt < 2000) return;
+		lastAttempt = now;
+
+		if (!STORYPED::_0x800DF3FC913355F3(character))
+		{
+			character = STORYPED::_0x112DDF56300BC6E5(tailorHash);
+			if (!STORYPED::_0x800DF3FC913355F3(character))
+			{
+				character = STORYPED::_0x4F76E3676583D951(tailorHash);
+				if (!STORYPED::_0x800DF3FC913355F3(character)) return;
+				STORYPED::_0x4F81EAD1DE8FA19B(character);
+			}
+			if (!WrG(characterRecord + 1, character)) return;
+		}
+
+		if (STORYPED::_0xEB98B38CA60742D7(character)) return;
+		if (assignedIndex == UINT32_MAX && !WrG(shopRecord + 21, tailorIndex)) return;
+
+		invoke<Void>(0x187D65F3AEC5D679ull, tailorHash, "Blackwater/Shops/Blw_Tailor");
+		const auto existing = STORYPED::_0x31C70A716CAE1FEE(character);
+		if (ENTITY::DOES_ENTITY_EXIST(existing) ||
+			ENTITY::DOES_ENTITY_EXIST(STORYPED::_0x0CADC3A977997472(character, false)))
+			STORYPED::_0x631CD2D77FDC0316(character);
+	}
+
+	static void UnlockBlackwaterTailorDoor()
+	{
+		if (ReadGlobal(40 + 39) != joaat_hash("Player_Zero")) return;
+		const auto ped = PLAYER::PLAYER_PED_ID();
+		if (!PLAYER::IS_PLAYER_PLAYING(PLAYER::PLAYER_ID()) || PED::IS_PED_DEAD_OR_DYING(ped, true) ||
+			PED::IS_PED_IN_COMBAT(ped, 0) || !CAM::IS_SCREEN_FADED_IN())
+			return;
+
+		const auto pos = ENTITY::GET_ENTITY_COORDS(ped, true, false);
+		if (!CanUnlockTailorDoor(pos.x, pos.y, pos.z, TIME::GET_CLOCK_HOURS())) return;
+
+		RestoreBlackwaterTailor();
+
+		static constexpr uint32_t door = 2526664466u;
+		if (!OBJECT::_DOES_DOOR_EXIST(door))
+		{
+			OBJECT::_0xD99229FE93B46286(door, true, true, false, 0, 0, false);
+			if (!OBJECT::_DOES_DOOR_EXIST(door)) return;
+		}
+
+		const int state = OBJECT::_0x160AA1B32F6139B8(door);
+		if (state > 0) OBJECT::_SET_DOOR_ACCELERATION_LIMIT(door, 0);
+	}
+
+	static bool RestoreNativeGates(ProgramState &state, bool live)
+	{
+		const auto program = live ? state.program : 0;
+		if (!state.mapGate.Restore(program) || !state.promptGate.Restore(program)) return false;
+		for (auto &patch : state.accessGates)
+			if (!patch.Restore(program)) return false;
+		if (live && state.frameCountSlot)
+		{
+			scrNativeHandler current = nullptr;
+			if (!Satchel_Read(reinterpret_cast<uintptr_t>(state.frameCountSlot), current) ||
+				(current == state.accessHandler &&
+					!ShopScript::ExchangeSlot(state.frameCountSlot, current, s_frameCount)))
+				return false;
+		}
+		if (live && state.promptSlot)
+		{
+			scrNativeHandler current = nullptr;
+			if (!Satchel_Read(reinterpret_cast<uintptr_t>(state.promptSlot), current) ||
+				(current == state.promptHandler && !ShopScript::ExchangeSlot(state.promptSlot, current, s_isBitSet)))
+				return false;
+		}
+		state.promptSlot = nullptr;
+		state.promptHandler = nullptr;
+		state.frameCountSlot = nullptr;
+		state.accessHandler = nullptr;
+		state.accessGates.clear();
+		return true;
+	}
+
+	static bool InstallMapGate(ProgramState &state, uint32_t count)
+	{
+		static constexpr uint32_t function = 0x4E509;
+		static constexpr uint32_t nextFunction = 0x4E665;
+		static constexpr uint32_t isArthur = 0x103C5;
+		uint8_t original[nextFunction - function + 1] = {};
+		const auto *address = ScriptPatch::Address(state.program, function, sizeof(original));
+		if (!address || !Satchel_Read(reinterpret_cast<uintptr_t>(address), original, sizeof(original)) ||
+			original[0] != Enter || original[1] != 2 || original[sizeof(original) - 1] != Enter)
+			return false;
+
+		size_t condition = 0, after = 0;
+		for (size_t i = 5 + original[4]; i + 4 < sizeof(original); ++i)
+		{
+			if (!MatchesCall(original + i, isArthur)) continue;
+			if (condition) return false;
+			condition = i;
+		}
+		if (!condition) return false;
+		bool lowerBound = false, upperBound = false;
+		for (size_t i = condition + 4; i + 4 < sizeof(original) && i < condition + 48; ++i)
+		{
+			if (original[i] == LoadLocal && original[i + 1] == 0)
+			{
+				lowerBound |= original[i + 2] == 0x4D ||
+					(original[i + 2] == PushByte && original[i + 3] == 6);
+				upperBound |= original[i + 2] == PushByte && original[i + 3] == 17;
+			}
+			if (original[i] == PushZero && original[i + 1] == Leave && original[i + 2] == 2 &&
+				original[i + 3] == 1)
+			{
+				after = i + 4;
+				break;
+			}
+		}
+		if (!lowerBound || !upperBound || after < condition + 17 || after + 4 >= sizeof(original) ||
+			original[after] != LoadLocal || original[after + 1] != 0 ||
+			original[after + 2] != PushByte || original[after + 3] != 18)
+			return false;
+
+		size_t index = 0;
+		if (!FindNativeSlot(state, count, 0x77DFA958FCF100C1ull, s_frameCount, index)) return false;
+
+		vector<uint8_t> code;
+		AppendCall(code, isArthur);
+		code.insert(code.end(), {LoadLocal, 0, Native, 9, uint8_t(index >> 8), uint8_t(index)});
+		const size_t show = AppendJump(code, JumpIfFalse);
+		AppendReturn(code, false, 2);
+		code.resize(after - condition, Nop);
+		SetJump(code, show, code.size());
+
+		if (!ShopScript::ExchangeSlot(state.table + index, s_frameCount, FrameCountOrShopVisibility))
+			return false;
+		state.frameCountSlot = state.table + index;
+		state.accessHandler = FrameCountOrShopVisibility;
+		if (state.mapGate.Install(state.program, function + static_cast<uint32_t>(condition), code))
+			return true;
+
+		RestoreNativeGates(state, true);
+		return false;
+	}
+
+	static bool NeedsCleanup(const ProgramState &state)
+	{
+		return state.checkedStable || state.checkedMap || state.checkedAccess;
+	}
+
+	static void Update(ProgramState &state, uint32_t script, const StableGate &gate,
+		bool stable, bool map, bool access = false)
+	{
+		if (!stable && !map && !access && !NeedsCleanup(state)) return;
+
+		uintptr_t program = 0;
+		scrNativeHandler *table = nullptr;
+		uint32_t count = 0;
+		if (!ShopScript::GetLiveTable(s_getProgram, script, table, count, &program) && program)
+			return;
+		if (program != state.program || table != state.table)
+		{
+			state = ProgramState{};
+			state.program = program;
+			state.table = table;
+		}
+		if (!program) return;
+
+		if (!stable && state.stableGate.Restore(program)) state.checkedStable = false;
+		if (!map && !access && RestoreNativeGates(state, true))
+		{
+			state.checkedMap = false;
+			state.checkedAccess = false;
+		}
+
+		if (stable && !state.checkedStable)
+		{
+			state.checkedStable = true;
+			InstallStableGate(state, gate);
+		}
+		if (map && !state.checkedMap)
+		{
+			state.checkedMap = true;
+			InstallMapGate(state, count);
+		}
+		if (access && !state.checkedAccess)
+		{
+			state.checkedAccess = true;
+			if (script == kShortUpdate)
+				InstallAccessGates(state, count, kTownSites, TownFrameCount);
+			else if (script == kStableShop)
+			{
+				InstallAccessGates(state, count, kStableSites, ShopFrameCount<kStableType>);
+				InstallPromptGate<kStableType>(state, count, 0x1F259);
+			}
+			else if (script == kTailorShop)
+			{
+				InstallAccessGates(state, count, kTailorSites, ShopFrameCount<kTailorType>);
+				InstallPromptGate<kTailorType>(state, count, 0x1B5A5);
+			}
+		}
+	}
+
+	static void Tick()
+	{
+		if (!g_stableUnlocker && !g_tailorUnlocker && !NeedsCleanup(s_short) &&
+			!NeedsCleanup(s_long) && !NeedsCleanup(s_stableShop) && !NeedsCleanup(s_tailorShop))
+			return;
+		static DWORD last = 0;
+		const DWORD now = GetTickCount();
+		if (now - last < 100) return;
+		last = now;
+		s_story = !NETWORK::NETWORK_IS_SESSION_ACTIVE() && !NETWORK::NETWORK_IS_GAME_IN_PROGRESS();
+		if (s_story && g_tailorUnlocker) UnlockBlackwaterTailorDoor();
+		if (s_story && !s_getProgram)
+		{
+			static const auto getProgram = StoryHorseRename::ResolveGetProgram();
+			s_getProgram = getProgram;
+		}
+		if (!s_getProgram) return;
+
+		const bool stable = s_story && g_stableUnlocker;
+		const bool tailor = s_story && g_tailorUnlocker;
+		Update(s_short, kShortUpdate, kShortStableGate, stable, false, stable || tailor);
+		Update(s_long, kLongUpdate, kLongStableGate, stable, stable || tailor);
+		Update(s_stableShop, kStableShop, kShortStableGate, false, false, stable);
+		Update(s_tailorShop, kTailorShop, kShortStableGate, false, false, tailor);
+		s_promptReady = false;
+		if ((stable || tailor) && IsEarlyBlackwater() && ReadGlobal(kCurrentTown) == kBlackwaterTown)
+		{
+			const auto player = PLAYER::PLAYER_ID();
+			const auto ped = PLAYER::PLAYER_PED_ID();
+			s_promptReady = PLAYER::IS_PLAYER_PLAYING(player) && !PED::IS_PED_DEAD_OR_DYING(ped, true) &&
+				!PED::IS_PED_IN_COMBAT(ped, 0) && CAM::IS_SCREEN_FADED_IN() &&
+				(ReadGlobal(kLawState) & 4096u) == 0;
+			if (s_promptReady)
+			{
+				static constexpr uint32_t stableDoors[] = {
+					3317385806u, 3010471352u, joaat_hash("BLA_CARRIAGE_DOOR03"), joaat_hash("BLA_CARRIAGE_DOOR04")
+				};
+				OpenShopDoors(kStableId, kStableType, stableDoors);
+			}
+		}
+	}
+
+	static void Shutdown()
+	{
+		s_story = false;
+		if (!s_getProgram) return;
+		Update(s_short, kShortUpdate, kShortStableGate, false, false);
+		Update(s_long, kLongUpdate, kLongStableGate, false, false);
+		Update(s_stableShop, kStableShop, kShortStableGate, false, false);
+		Update(s_tailorShop, kTailorShop, kShortStableGate, false, false);
 	}
 }
 
@@ -8568,7 +9506,6 @@ namespace Gunsmith
 		if (!FindSlots(liveTable, count, slots))
 		{
 			s_incompatibleTable = liveTable;
-			OutputDebugStringA("[Dreamaker] Gunsmith native table not recognized.\n");
 			return;
 		}
 		if (!ReadWeaponUnlocks()) return;
@@ -8582,7 +9519,6 @@ namespace Gunsmith
 			{
 				Restore(liveTable);
 				s_incompatibleTable = liveTable;
-				OutputDebugStringA("[Dreamaker] Could not install gunsmith native hooks.\n");
 				return;
 			}
 			hook.slot = slots[i];
@@ -8639,14 +9575,6 @@ namespace Tailor
 		{ joaat_hash("CLOTHING_OUTFIT_NEW_BLCKSHOP_002_H"), joaat_hash("CLOTHING_STYLE_OUTFIT_NEW_BLCKSHOP_002_H"), 240, 17 },
 	};
 
-	struct PricePatch
-	{
-		uint8_t *address = nullptr;
-		size_t size = 0;
-		uint8_t original[8] = {};
-		uint8_t replacement[8] = {};
-	};
-
 	template<uint32_t Script>
 	struct OutfitShop
 	{
@@ -8670,11 +9598,8 @@ namespace Tailor
 
 		GetScrProgramFn s_getProgram = nullptr;
 		uint32_t s_programHash = Script;
-		scrNativeHandler s_round = nullptr;
 		scrNativeHandler s_isUnlocked = nullptr;
-		scrNativeHandler *s_roundSlot = nullptr;
-		PricePatch s_price;
-		bool s_multiplierFirst = false;
+		ShopScript::PriceHook s_pricing;
 		scrNativeHandler s_original = nullptr;
 		scrNativeHandler s_itemInfo = nullptr;
 		scrNativeHandler s_itemCost = nullptr;
@@ -8729,150 +9654,15 @@ namespace Tailor
 
 		void HandleRoundPrice(scrNativeCallContext *ctx)
 		{
-			if (ctx->m_ArgCount != 3)
-			{
-				s_round(ctx);
-				return;
-			}
+			uint32_t item = 0;
+			if (!s_pricing.Round(ctx, item)) return;
 
-			const int32_t base = ctx->GetArg<int32_t>(s_multiplierFirst ? 1 : 0);
-			const float multiplier = ctx->GetArg<float>(s_multiplierFirst ? 0 : 1);
-			const uint32_t item = ctx->GetArg<uint32_t>(2);
-			const float total = static_cast<float>(base) * multiplier;
-			uint64_t arg = 0;
-			memcpy(&arg, &total, sizeof(total));
-			scrNativeCallContext round = {};
-			round.m_ReturnValue = ctx->m_ReturnValue;
-			round.m_ArgCount = 1;
-			round.m_Args = &arg;
-			s_round(&round);
-
-			if (!g_tailorUnlocker || !s_active || !s_price.address) return;
+			if (!g_tailorUnlocker || !s_active || !s_pricing.s_price.address) return;
 			const StoreOutfit *outfit = FindStoreOutfit(item, ActiveShop());
 			bool premium = false;
 			if (!outfit || !NeedsHonorPremium(*outfit, premium) || !premium) return;
 			auto *amount = static_cast<int32_t *>(ctx->m_ReturnValue);
 			if (*amount > 0 && *amount <= INT32_MAX / 2) *amount *= 2;
-		}
-
-		bool FindPricePatch(const vector<uint8_t> &code, const vector<scrNativeHandler> &entries,
-			PricePatch &patch, uint32_t &offset, size_t &nativeIndex, bool &multiplierFirst)
-		{
-			bool found = false;
-			for (uint32_t pos = 0; pos + 22 <= code.size(); ++pos)
-			{
-				const auto *p = code.data() + pos;
-				if (p[0] != 0x66 || p[1] != 0 || p[2] != 0x37 ||
-					StoryHorseRename::ReadOperand(p + 3) != ShopScript::kShopCost)
-					continue;
-				unsigned call = 7;
-				if (p[call] == 0x6F && p[call + 1] == 1 && p[call + 2] == 0)
-					call += 3;
-				else
-				{
-					if (p[call] == 0x09) ++call;
-					else if (!kIsTailor && p[call] == 0x6D && p[call + 1] == 1) call += 2;
-					else continue;
-
-					if (p[call] == 0x2F) ++call;
-					else if (!kIsTailor && p[call] == 0x6D && p[call + 1] == 0) call += 2;
-					else continue;
-				}
-				if (p[call] != 0x66 || p[call + 1] != 1 || p[call + 2] != 0x39) continue;
-				call += 2;
-				const uint32_t target = uint32_t(p[call + 1]) | (uint32_t(p[call + 2]) << 8) |
-					(uint32_t(p[call + 3]) << 16);
-				if (target + 2 > code.size() || code[target] != 0x22 || code[target + 1] != 5)
-					continue;
-				unsigned start = call + 4;
-				if (pos + start + 8 > code.size() || p[start] != 0x36) continue;
-				const bool first = p[start + 1] == 0x24;
-				if (first && (pos < 2 || p[-2] != 0x66)) continue;
-				if (!first && (p[start + 1] != 0x66 || p[start + 3] != 0x24)) continue;
-				const uint8_t multiplierSlot = first ? p[-1] : p[start + 2];
-				if (kIsTailor ? multiplierSlot != 4 : (multiplierSlot < 4 || multiplierSlot > 6)) continue;
-				const unsigned native = start + (first ? 2 : 4);
-				if (p[native] != 0x03 || p[native + 1] != 5) continue;
-				const size_t le = p[native + 2] | (size_t(p[native + 3]) << 8);
-				const size_t be = p[native + 3] | (size_t(p[native + 2]) << 8);
-				const size_t index = le < entries.size() && entries[le] == s_round ? le : be;
-				if (index >= entries.size() || entries[index] != s_round) continue;
-
-				unsigned end = native + 4;
-				if (pos + end + 7 > code.size()) continue;
-				if (p[end] == 0x67 && p[end + 2] == 0x66 && p[end + 1] == p[end + 3]) end += 4;
-				if (p[end] != 0x50 || p[end + 1] != 2 || p[end + 2] != 1) continue;
-				if (found) return false;
-
-				patch.size = native + 4 - start;
-				memcpy(patch.original, p + start, patch.size);
-				memcpy(patch.replacement, patch.original, patch.size);
-				patch.replacement[0] = 0x66;
-				patch.replacement[1] = first ? 0 : p[start + 2];
-				if (!first)
-				{
-					patch.replacement[2] = 0x66;
-					patch.replacement[3] = 0;
-				}
-				patch.replacement[native + 1 - start] = 13;
-				offset = pos + start;
-				nativeIndex = index;
-				multiplierFirst = first;
-				found = true;
-			}
-			return found;
-		}
-
-		static bool WritePricePatch(const PricePatch &patch, bool restore)
-		{
-			const uint8_t *from = restore ? patch.replacement : patch.original;
-			const uint8_t *to = restore ? patch.original : patch.replacement;
-			uint8_t current[8] = {};
-			if (!Satchel_Read(reinterpret_cast<uintptr_t>(patch.address), current, patch.size)) return false;
-			if (memcmp(current, to, patch.size) == 0) return true;
-			if (memcmp(current, from, patch.size) != 0) return false;
-			DWORD protect = 0, ignored = 0;
-			if (!VirtualProtect(patch.address, patch.size, PAGE_READWRITE, &protect)) return false;
-			memcpy(patch.address, to, patch.size);
-			VirtualProtect(patch.address, patch.size, protect, &ignored);
-			return true;
-		}
-
-		void InstallOutfitPrice(uintptr_t program, scrNativeHandler *table,
-			const vector<scrNativeHandler> &entries)
-		{
-			uintptr_t pageTable = 0;
-			uint32_t size = 0;
-			if (!s_round || !Satchel_Read(program + 0x10, pageTable) || !pageTable ||
-				!Satchel_Read(program + 0x1C, size) || size < 0x1000 || size > 0x400000)
-				return;
-
-			vector<uint8_t *> pages((size + 0x3FFF) >> 14);
-			if (!Satchel_Read(pageTable, pages.data(), pages.size() * sizeof(pages[0]))) return;
-			vector<uint8_t> code(size);
-			for (size_t i = 0; i < pages.size(); ++i)
-			{
-				const size_t offset = i << 14;
-				const size_t length = size - offset < 0x4000 ? size - offset : 0x4000;
-				if (!pages[i] || !Satchel_Read(reinterpret_cast<uintptr_t>(pages[i]), code.data() + offset, length))
-					return;
-			}
-
-			PricePatch patch = {};
-			uint32_t offset = 0;
-			size_t index = 0;
-			bool first = false;
-			if (!FindPricePatch(code, entries, patch, offset, index, first) ||
-				(offset & 0x3FFF) + patch.size > 0x4000)
-				return;
-
-			patch.address = StoryHorseRename::CodePtr(pages.data(), size, offset);
-			if (!patch.address || !ShopScript::ExchangeSlot(&table[index], s_round, RoundOutfitPrice)) return;
-			s_roundSlot = &table[index];
-			s_multiplierFirst = first;
-			if (WritePricePatch(patch, false)) s_price = patch;
-			else if (ShopScript::ExchangeSlot(s_roundSlot, RoundOutfitPrice, s_round))
-				s_roundSlot = nullptr;
 		}
 
 		bool IsRetailGarment(uint32_t item)
@@ -8921,7 +9711,7 @@ namespace Tailor
 			else
 			{
 				const StoreOutfit *outfit = FindStoreOutfit(item, shop);
-				if (!s_price.address || !outfit) return;
+				if (!s_pricing.s_price.address || !outfit) return;
 				const uint32_t expectedHonor = outfit->minimumHonor == 120 ?
 					joaat_hash("SHOP_HONOR_LOW") : joaat_hash("SHOP_HONOR_HIGH");
 				constexpr uint32_t honorRule = joaat_hash("INV_REQ_TYPE_HONOR_LEVEL_UNLOCKED");
@@ -8950,20 +9740,7 @@ namespace Tailor
 						return false;
 				}
 			}
-			if (liveTable && liveTable == s_table)
-			{
-				if (s_price.address && !WritePricePatch(s_price, true)) return false;
-				s_price = {};
-				if (s_roundSlot)
-				{
-					scrNativeHandler current = nullptr;
-					if (!Satchel_Read(reinterpret_cast<uintptr_t>(s_roundSlot), current) ||
-						(current == RoundOutfitPrice && !ShopScript::ExchangeSlot(s_roundSlot, current, s_round)))
-						return false;
-				}
-			}
-			s_price = {};
-			s_roundSlot = nullptr;
+			if (!s_pricing.Restore(liveTable && liveTable == s_table, RoundOutfitPrice)) return false;
 			s_table = nullptr;
 			s_stockSlots.clear();
 			return true;
@@ -8973,7 +9750,7 @@ namespace Tailor
 		{
 			const GetNativeHandlerFn lookup = ResolveNativeHandlerLookup();
 			if (!lookup) return false;
-			s_round = lookup(0xF2DB717A73826179ull);
+			s_pricing.s_round = lookup(0xF2DB717A73826179ull);
 			s_isUnlocked = lookup(0xC4B660C7B6040E75ull);
 			s_original = lookup(0xE0EA5C031AE5539Full);
 			if (!s_original) return false;
@@ -9003,9 +9780,7 @@ namespace Tailor
 				}
 				s_stockSlots.push_back(slot);
 			}
-			InstallOutfitPrice(program, table, entries);
-			if (!s_price.address)
-				OutputDebugStringA("[Dreamaker] Outfit shop price code not recognized. Early outfit purchases unavailable.\n");
+			s_pricing.Install(program, table, entries, RoundOutfitPrice, kIsTailor);
 			s_active = true;
 			return true;
 		}
@@ -9073,10 +9848,7 @@ namespace Tailor
 			if (!enabled || !table || table == s_incompatible) return;
 
 			if (!Install(program, table, count))
-			{
 				s_incompatible = table;
-				OutputDebugStringA("[Dreamaker] Outfit shop stock native table not recognized.\n");
-			}
 		}
 
 		void Shutdown()
@@ -9099,5 +9871,502 @@ namespace Tailor
 	{
 		OutfitShop<kTailorScript>::Instance().Shutdown();
 		OutfitShop<kGeneralScript>::Instance().Shutdown();
+	}
+}
+
+namespace StableUnlocker
+{
+	using ShopScript::GetScrProgramFn;
+
+	static constexpr uint32_t kAlternateScript = joaat_hash("shop_horse_shop");
+	static constexpr uint32_t kScript = joaat_hash("shop_horse_shop_sp");
+	static constexpr uint32_t kStockScript = joaat_hash("short_update");
+	static constexpr uint32_t kStock = joaat_hash("ST_HORSE_SHOP");
+	static constexpr uint32_t kHorse = joaat_hash("HORSE");
+	static constexpr uint32_t kMissionComplete = joaat_hash("INV_REQ_TYPE_MISSION_COMPLETE");
+	static constexpr uint32_t kMissionRunning = joaat_hash("INV_REQ_TYPE_MISSION_RUNNING");
+	static constexpr uint32_t kStoryStage = joaat_hash("INV_REQ_TYPE_RCM_STAGE_COMPLETE");
+	static constexpr uint32_t kInRegion = joaat_hash("INV_REQ_TYPE_IN_REGION");
+	static constexpr uint32_t kStoryMode = joaat_hash("INV_REQ_TYPE_SP");
+	static constexpr int32_t kBonusPrice = 45000;
+	static constexpr uint32_t kBonusThoroughbred = joaat_hash("HORSE_BREED_THOROUGHBRED_REVERSEDAPPLEBLACK");
+	static constexpr uint32_t kBonusArdennes = joaat_hash("HORSE_BREED_ARDENNES_IRONGREYROAN");
+
+	struct StableScript
+	{
+		scrNativeHandler *table = nullptr;
+		scrNativeHandler *incompatible = nullptr;
+		ShopScript::PriceHook pricing;
+		vector<scrNativeHandler *> requirementSlots;
+		vector<scrNativeHandler *> costSlots;
+		bool active = false;
+	};
+
+	static GetScrProgramFn s_getProgram = nullptr;
+	static scrNativeHandler s_requirement = nullptr;
+	static scrNativeHandler s_inventoryItem = nullptr;
+	static scrNativeHandler s_group = nullptr;
+	static scrNativeHandler s_itemInfo = nullptr;
+	static scrNativeHandler s_cashCost = nullptr;
+	static StableScript s_shop;
+	static StableScript s_alternateShop;
+	static StableScript s_stock;
+
+	template<uint32_t Script>
+	static StableScript &ScriptState()
+	{
+		if (Script == kStockScript) return s_stock;
+		if (Script == kAlternateScript) return s_alternateShop;
+		return s_shop;
+	}
+
+	struct ProgressionRule
+	{
+		uint32_t item;
+		uint32_t type;
+		uint32_t target;
+	};
+	struct StockRule
+	{
+		uint32_t item;
+		uint32_t region;
+		uint32_t type;
+		uint32_t target;
+	};
+
+	static constexpr StockRule kKnownStock[] = {
+		{0x10CCB8F7, 0x0D912E67, kMissionComplete, 0xEF83412D},
+		{0x1489173F, 0x5647E155, kMissionComplete, 0xEF83412D},
+		{0x41719E1E, 0x2A8A710C, kStoryStage, 0xF2C1A174},
+		{0x441BEFFA, 0x2A6CBBA2, kStoryStage, 0xF2C1A174},
+		{0x647EDFA4, 0x507B5360, kStoryStage, 0x9BB2F488},
+		{0x690D383F, 0x507B5360, kStoryStage, 0x9BB2F488},
+		{0x724ABABB, 0x0D912E67, kMissionComplete, 0xEF83412D},
+		{0x73B86237, 0x0D912E67, kMissionComplete, 0xEF83412D},
+		{0x7757D820, 0x0D912E67, kMissionComplete, 0xEF83412D},
+		{0x79D87BF4, 0x4663EEB9, kStoryStage, 0xFD19B500},
+		{0x80A50B53, 0x5647E155, kMissionComplete, 0xEF83412D},
+		{0x8C3D4706, 0x0D912E67, kMissionComplete, 0xEF83412D},
+		{0x97F01E31, 0x2A8A710C, kStoryStage, 0xFD19B500},
+		{0x9C2B743B, 0x2A6CBBA2, kStoryStage, 0xF2C1A174},
+		{0x9EDEA759, 0x2A6CBBA2, kStoryStage, 0xF2C1A174},
+		{0xAE92FB4B, 0x4663EEB9, kStoryStage, 0xFD19B500},
+		{0xBD3AB0BC, 0x507B5360, kStoryStage, 0x9BB2F488},
+		{0xCC776E67, 0x5647E155, kMissionComplete, 0xEF83412D},
+	};
+
+	static const StockRule *KnownStockRule(uint32_t item)
+	{
+		for (const auto &rule : kKnownStock)
+			if (rule.item == item) return &rule;
+		return nullptr;
+	}
+
+	static bool IsBonusHorse(uint32_t item)
+	{
+		return item == kBonusThoroughbred || item == kBonusArdennes;
+	}
+
+	static uint32_t KnownStockRegion(uint32_t item)
+	{
+		if (IsBonusHorse(item)) return joaat_hash("REGION_HRT_VALENTINE");
+		const auto *rule = KnownStockRule(item);
+		return rule ? rule->region : 0;
+	}
+
+	static vector<ProgressionRule> s_allowedRules;
+	static unordered_map<uint64_t, uint32_t> s_missionRecords;
+
+	static uint32_t ActiveRegion()
+	{
+		uint32_t shop = 0;
+		if (!RdG(1914319 + 16855 + 1, shop)) return 0;
+		switch (shop)
+		{
+			case 13: return joaat_hash("REGION_GRT_BLACKWATER");
+			case 35: return joaat_hash("REGION_SCM_HORSE_SHOP");
+			case 44: return joaat_hash("REGION_BAY_SAINT_DENIS");
+			case 63: return joaat_hash("REGION_BGV_STRAWBERRY");
+			case 76: return joaat_hash("REGION_HRT_VALENTINE");
+			case 84: return joaat_hash("REGION_ROA_VANHORNPOST");
+			case 94: return joaat_hash("REGION_GAP_TUMBLEWEED");
+			default: return 0;
+		}
+	}
+
+	static bool Query(scrNativeHandler handler, uint64_t *args, uint32_t count)
+	{
+		uint64_t result = 0;
+		scrNativeCallContext ctx = {};
+		ctx.m_ReturnValue = &result;
+		ctx.m_Args = args;
+		ctx.m_ArgCount = count;
+		handler(&ctx);
+		return static_cast<uint32_t>(result) != 0;
+	}
+
+	static bool MissionRequirementMet(uint32_t type, uint32_t target, bool &met)
+	{
+		const bool storyStage = type == kStoryStage;
+		const uint64_t key = (uint64_t(storyStage) << 32) | target;
+		auto record = s_missionRecords.find(key);
+		uint32_t mission = 0;
+		if (record != s_missionRecords.end())
+		{
+			mission = record->second;
+		}
+		else
+		{
+			const int table = storyStage ? 1347702 : 1835011;
+			const int stride = storyStage ? 49 : 74;
+			const int nameOffset = storyStage ? 1 : 8;
+			const int missionOffset = storyStage ? 15 : 1;
+			uint32_t count = 0;
+			if (!target || !RdG(table, count) || count == 0) return false;
+			const uint32_t maxEntries = storyStage ? 200 : 81;
+			const uint32_t limit = count < maxEntries ? count : maxEntries;
+			for (uint32_t i = 0; i < limit; ++i)
+			{
+				const int entry = table + 1 + static_cast<int>(i) * stride;
+				char name[32] = {};
+				if (!Satchel_Read(reinterpret_cast<uintptr_t>(getGlobalPtr(entry + nameOffset)), name, sizeof(name)) ||
+					!memchr(name, 0, sizeof(name)) || joaat_hash(name) != target)
+					continue;
+				if (!RdG(entry + missionOffset, mission) || mission == 0 || mission >= 771) return false;
+				s_missionRecords.emplace(key, mission);
+				break;
+			}
+			if (mission == 0) return false;
+		}
+		uint32_t state = 0;
+		if (!RdG(12106 + 1 + static_cast<int>(mission) * 7 + 1, state)) return false;
+		met = type == kMissionRunning ? (state == 3 || state == 4) : (state == 5 || state == 6);
+		return true;
+	}
+
+	static bool IsHorse(uint32_t item)
+	{
+		uint64_t info[6] = {};
+		uint64_t args[] = {item, reinterpret_cast<uintptr_t>(info)};
+		return item && s_itemInfo && Query(s_itemInfo, args, _countof(args)) &&
+			static_cast<uint32_t>(info[2]) == kHorse;
+	}
+
+	static bool HasCashPrice(uint32_t item)
+	{
+		ShopScript::AcquireCost cost = {};
+		cost.capacity = ShopScript::kMaxCosts;
+		cost.additionalCapacity = 10;
+		uint64_t args[] = {item, ShopScript::kShopCost, reinterpret_cast<uintptr_t>(&cost)};
+		if (!Query(s_cashCost, args, _countof(args))) return false;
+		const auto *cash = ShopScript::FindCashEntry(cost);
+		if (!cash) return false;
+		const auto amount = static_cast<int32_t>(cash->amount);
+		return amount > 0 && amount <= INT32_MAX / 2;
+	}
+
+	static bool ReadEarlyPurchase(uint32_t item, uint32_t region, bool &known)
+	{
+		known = false;
+		if (!region || IsBonusHorse(item) || !IsHorse(item)) return false;
+
+		uint64_t entry[3] = {};
+		uint64_t entryArgs[] = {kStock, item, reinterpret_cast<uintptr_t>(entry)};
+		if (!Query(s_inventoryItem, entryArgs, _countof(entryArgs)) || static_cast<uint32_t>(entry[0]) != item ||
+			entry[2] > 32)
+			return false;
+
+		bool earlyOffer = false;
+		for (uint32_t group = 0; group < entry[2]; ++group)
+		{
+			uint64_t details[2] = {};
+			uint64_t groupArgs[] = {kStock, item, group, reinterpret_cast<uintptr_t>(details)};
+			if (!Query(s_group, groupArgs, _countof(groupArgs)) || details[1] > 32) return false;
+			bool here = true, eligible = true, waiting = false, recognized = true;
+			for (uint32_t i = 0; i < details[1]; ++i)
+			{
+				uint64_t rule[4] = {};
+				uint64_t args[] = {kStock, item, group, i, reinterpret_cast<uintptr_t>(rule)};
+				if (!Query(s_requirement, args, _countof(args))) return false;
+				const auto type = static_cast<uint32_t>(rule[0]);
+				const auto target = static_cast<uint32_t>(rule[1]);
+				if (type == kInRegion)
+				{
+					here = here && ((region == target) == (rule[2] > 0));
+				}
+				else if (rule[2] != 1)
+				{
+					recognized = false;
+				}
+				else if (type == kMissionComplete || type == kStoryStage || type == kMissionRunning)
+				{
+					bool met = false;
+					if (!MissionRequirementMet(type, target, met)) recognized = false;
+					else if (!met && type == kMissionRunning) eligible = false;
+					else if (!met) waiting = true;
+				}
+				else if (type != kStoryMode)
+				{
+					recognized = false;
+				}
+			}
+			if (!here || !eligible) continue;
+			if (!recognized) return false;
+			if (!waiting)
+			{
+				known = true;
+				return false;
+			}
+			earlyOffer = true;
+		}
+		known = true;
+		return earlyOffer;
+	}
+
+	static bool IsEarlyPurchase(uint32_t item, uint32_t region)
+	{
+		bool known = false;
+		const bool early = ReadEarlyPurchase(item, region, known);
+		if (known || !region || IsBonusHorse(item)) return early;
+
+		for (const auto &rule : s_allowedRules)
+		{
+			if (rule.item != item) continue;
+			bool met = false;
+			if (!MissionRequirementMet(rule.type, rule.target, met) || met) continue;
+			bool running = false;
+			if (rule.type == kMissionComplete && rule.target == 0x38E0C39B &&
+				MissionRequirementMet(kMissionRunning, rule.target, running) && running) continue;
+			return true;
+		}
+		const auto *rule = KnownStockRule(item);
+		bool met = false;
+		return rule && rule->region == region && MissionRequirementMet(rule->type, rule->target, met) && !met;
+	}
+
+	static uint32_t PurchaseRegion(uint32_t item)
+	{
+		const auto region = ActiveRegion();
+		return region ? region : KnownStockRegion(item);
+	}
+
+	template<uint32_t Script>
+	static void RoundHorsePrice(scrNativeCallContext *ctx)
+	{
+		auto &script = ScriptState<Script>();
+		uint32_t item = 0;
+		if (!script.pricing.Round(ctx, item) || !script.active || !g_stableUnlocker ||
+			!script.pricing.s_price.address) return;
+		const uint32_t region = PurchaseRegion(item);
+		auto *price = static_cast<int32_t *>(ctx->m_ReturnValue);
+		if (IsBonusHorse(item) && region == joaat_hash("REGION_HRT_VALENTINE"))
+			*price = kBonusPrice;
+		else if (*price > 0 && *price <= INT32_MAX / 2 && region && IsEarlyPurchase(item, region))
+			*price *= 2;
+	}
+
+	template<uint32_t Script>
+	static void FillCashCost(scrNativeCallContext *ctx)
+	{
+		const bool hasArgs = ctx->m_ArgCount == 3 && ctx->m_Args;
+		const uint32_t item = hasArgs ? ctx->GetArg<uint32_t>(0) : 0;
+		const uint32_t costType = hasArgs ? ctx->GetArg<uint32_t>(1) : 0;
+		auto *cost = hasArgs ? ctx->GetArg<ShopScript::AcquireCost *>(2) : nullptr;
+		s_cashCost(ctx);
+		const auto &script = ScriptState<Script>();
+		if (!script.active || !g_stableUnlocker || script.pricing.s_price.address ||
+			costType != ShopScript::kShopCost || !cost || !ctx->m_ReturnValue ||
+			!*static_cast<const uint32_t *>(ctx->m_ReturnValue))
+			return;
+		auto *cash = ShopScript::FindCashEntry(*cost);
+		if (!cash) return;
+		const auto amount = static_cast<int32_t>(cash->amount);
+		const uint32_t region = PurchaseRegion(item);
+		if (amount > 0 && amount <= INT32_MAX / 2 && region && IsEarlyPurchase(item, region))
+			cash->amount = (cash->amount & 0xFFFFFFFF00000000ull) | static_cast<uint32_t>(amount * 2);
+	}
+
+	static bool IsBonusEditionRule(uint32_t item, uint32_t type)
+	{
+		if (item == kBonusArdennes) return type == joaat_hash("INV_REQ_GAME_EDITION_PREORDER");
+		return item == kBonusThoroughbred &&
+			(type == joaat_hash("INV_REQ_GAME_EDITION_SPECIAL") || type == joaat_hash("INV_REQ_GAME_EDITION_ULTIMATE"));
+	}
+
+	template<uint32_t Script>
+	static void FillRequirement(scrNativeCallContext *ctx)
+	{
+		const bool hasArgs = ctx->m_ArgCount == 5 && ctx->m_Args;
+		const uint32_t stock = hasArgs ? ctx->GetArg<uint32_t>(0) : 0;
+		const uint32_t item = hasArgs ? ctx->GetArg<uint32_t>(1) : 0;
+		auto *rule = hasArgs ? ctx->GetArg<uint64_t *>(4) : nullptr;
+		s_requirement(ctx);
+		const auto &script = ScriptState<Script>();
+		if (!script.active || !g_stableUnlocker) return;
+		const bool returned = ctx->m_ReturnValue && *static_cast<const uint32_t *>(ctx->m_ReturnValue);
+		if (!returned || !rule) return;
+
+		const auto type = static_cast<uint32_t>(rule[0]);
+		const auto target = static_cast<uint32_t>(rule[1]);
+		const auto *known = KnownStockRule(item);
+		const bool editionRule = IsBonusEditionRule(item, type);
+		const bool stockRule = known && known->type == type && known->target == target;
+		if (static_cast<int32_t>(rule[2]) != 1 || (stock != kStock && !editionRule && !stockRule)) return;
+
+		if (editionRule)
+		{
+			if (Script != kStockScript && !script.pricing.s_price.address) return;
+		}
+		else
+		{
+			if (type != kMissionComplete && type != kStoryStage) return;
+			bool met = false;
+			if (IsBonusHorse(item) || (!stockRule && (!IsHorse(item) || !HasCashPrice(item))) ||
+				!MissionRequirementMet(type, target, met) || met)
+				return;
+			const auto tracked = std::find_if(s_allowedRules.begin(), s_allowedRules.end(),
+				[=](const ProgressionRule &r) { return r.item == item && r.type == type && r.target == target; });
+			if (tracked == s_allowedRules.end()) s_allowedRules.push_back({item, type, target});
+		}
+		rule[0] = kStoryMode;
+		rule[1] = 0;
+	}
+
+	static bool RestoreSlots(const vector<scrNativeHandler *> &slots, scrNativeHandler hook, scrNativeHandler original)
+	{
+		for (auto *slot : slots)
+		{
+			scrNativeHandler current = nullptr;
+			if (!Satchel_Read(reinterpret_cast<uintptr_t>(slot), current) ||
+				(current == hook && !ShopScript::ExchangeSlot(slot, current, original)))
+				return false;
+		}
+		return true;
+	}
+
+	template<uint32_t Script>
+	static bool Restore(StableScript &script, scrNativeHandler *liveTable)
+	{
+		script.active = false;
+		const bool live = liveTable && liveTable == script.table;
+		if (live && (!RestoreSlots(script.requirementSlots, FillRequirement<Script>, s_requirement) ||
+			!RestoreSlots(script.costSlots, FillCashCost<Script>, s_cashCost)))
+			return false;
+		if (Script != kStockScript && !script.pricing.Restore(live, RoundHorsePrice<Script>)) return false;
+		script.requirementSlots.clear();
+		script.costSlots.clear();
+		script.table = nullptr;
+		return true;
+	}
+
+	template<uint32_t Script>
+	static bool Install(StableScript &script, uintptr_t program, scrNativeHandler *table, uint32_t count)
+	{
+		const auto lookup = ResolveNativeHandlerLookup();
+		if (!lookup) return false;
+		s_requirement = lookup(0xE0EA5C031AE5539Full);
+		s_inventoryItem = lookup(0xCFB06801F5099B25ull);
+		s_group = lookup(0x76C752D788A76813ull);
+		s_itemInfo = lookup(0xFE90ABBCBFDC13B2ull);
+		s_cashCost = lookup(0x74F7928816E4E181ull);
+		if (!s_requirement || !s_inventoryItem || !s_group || !s_itemInfo || !s_cashCost)
+			return false;
+
+		vector<scrNativeHandler> entries(count);
+		if (!Satchel_Read(reinterpret_cast<uintptr_t>(table), entries.data(), entries.size() * sizeof(entries[0])))
+			return false;
+		script.requirementSlots.reserve(count);
+		script.costSlots.reserve(count);
+		script.table = table;
+		if (Script != kStockScript)
+		{
+			script.pricing.s_round = lookup(0xF2DB717A73826179ull);
+			script.pricing.Install(program, table, entries, RoundHorsePrice<Script>, false);
+		}
+		const bool useCashHook = Script != kStockScript && !script.pricing.s_price.address;
+		for (size_t i = 0; i < entries.size(); ++i)
+		{
+			if (entries[i] == s_requirement)
+			{
+				if (!ShopScript::ExchangeSlot(&table[i], s_requirement, FillRequirement<Script>))
+				{
+					Restore<Script>(script, table);
+					return false;
+				}
+				script.requirementSlots.push_back(&table[i]);
+			}
+			else if (useCashHook && entries[i] == s_cashCost)
+			{
+				if (!ShopScript::ExchangeSlot(&table[i], s_cashCost, FillCashCost<Script>))
+				{
+					Restore<Script>(script, table);
+					return false;
+				}
+				script.costSlots.push_back(&table[i]);
+			}
+		}
+		if (script.requirementSlots.empty() || (useCashHook && script.costSlots.empty()))
+		{
+			Restore<Script>(script, table);
+			return false;
+		}
+		script.active = true;
+		return true;
+	}
+
+	template<uint32_t Script>
+	static void UpdateScript(bool enabled)
+	{
+		auto &script = ScriptState<Script>();
+		scrNativeHandler *table = nullptr;
+		uint32_t count = 0;
+		uintptr_t program = 0;
+		if (!ShopScript::GetLiveTable(s_getProgram, Script, table, count, &program)) table = nullptr;
+		if (!enabled || script.incompatible != table) script.incompatible = nullptr;
+		if (script.active && enabled && script.table == table) return;
+		if (script.table && !Restore<Script>(script, table)) return;
+		if (!enabled || !table || table == script.incompatible) return;
+		if (!Install<Script>(script, program, table, count))
+			script.incompatible = table;
+	}
+
+	static void Tick()
+	{
+		if (!g_stableUnlocker && !s_shop.table && !s_alternateShop.table && !s_stock.table)
+		{
+			s_shop.incompatible = nullptr;
+			s_alternateShop.incompatible = nullptr;
+			s_stock.incompatible = nullptr;
+			return;
+		}
+		static DWORD last = 0;
+		const DWORD now = GetTickCount();
+		if (now - last < 100) return;
+		last = now;
+		const bool enabled = g_stableUnlocker &&
+			!NETWORK::NETWORK_IS_SESSION_ACTIVE() && !NETWORK::NETWORK_IS_GAME_IN_PROGRESS();
+		if (enabled && !s_getProgram)
+		{
+			static const auto getProgram = StoryHorseRename::ResolveGetProgram();
+			s_getProgram = getProgram;
+			if (!s_getProgram) return;
+		}
+		UpdateScript<kStockScript>(enabled);
+		UpdateScript<kScript>(enabled);
+		UpdateScript<kAlternateScript>(enabled);
+		if (!enabled)
+		{
+			s_missionRecords.clear();
+			s_allowedRules.clear();
+		}
+	}
+
+	static void Shutdown()
+	{
+		if (s_stock.table) UpdateScript<kStockScript>(false);
+		if (s_shop.table) UpdateScript<kScript>(false);
+		if (s_alternateShop.table) UpdateScript<kAlternateScript>(false);
+		s_missionRecords.clear();
+		s_allowedRules.clear();
 	}
 }
