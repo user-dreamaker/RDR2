@@ -1,6 +1,7 @@
 #include "script.h"
 
 #include <algorithm>
+#include <array>
 #include <vector>
 #include <string>
 
@@ -33,6 +34,7 @@ static void BountyFreeRoam_Tick();
 static void NoForcedHolstering_Tick();
 static void StableNpcCalm_Tick();
 static void BlanketRemover_Tick();
+static void HorseRaces_Tick();
 static bool StableShopUiActive();
 static bool IsFaceCovered(Ped ped);
 static int SafeWorldGetAllPeds(int *arr, int n);
@@ -131,6 +133,7 @@ int g_blanketRemover = 0;
 static bool g_gunsmithUnlocker = false;
 static bool g_tailorUnlocker = false;
 static bool g_stableUnlocker = false;
+static bool g_horseRaces = false;
 
 int g_perfectHorses = 1;
 int g_perfectHorsesHealth = 6;
@@ -1700,6 +1703,7 @@ static void LoadConfig()
 	g_gunsmithUnlocker = GetPrivateProfileIntA("Config", "Gunsmith_Unlocker", 0, iniPath.c_str()) == 1;
 	g_tailorUnlocker = GetPrivateProfileIntA("Config", "Tailor_Unlocker", 0, iniPath.c_str()) == 1;
 	g_stableUnlocker = GetPrivateProfileIntA("Config", "Stable_Unlocker", 0, iniPath.c_str()) == 1;
+	g_horseRaces = GetPrivateProfileIntA("Config", "Random_Encounters|Horse_Races", 0, iniPath.c_str()) == 1;
 
 	if (GetFileAttributesA(iniPath.c_str()) == INVALID_FILE_ATTRIBUTES)
 		return;
@@ -3976,6 +3980,7 @@ void main()
 		Tailor::Tick();
 		StableUnlocker::Tick();
 		BlackwaterShops::Tick();
+		HorseRaces_Tick();
 
 		WAIT(0);
 	}
@@ -5021,6 +5026,7 @@ void SniperHook_Shutdown()
 #include <cctype>
 
 static const int kArrayHeader = 40 + 1095 + 1;
+static constexpr int kAcceptedHorseShop = 1931204;
 static const int kStride      = 436;
 static const int kSlots       = 7;
 static const int kHorsePedArray = 1900383;
@@ -5056,6 +5062,218 @@ static bool WrG(int idx, uint32_t v)
 	if (!p) return false;
 	__try { *(volatile uint32_t *)p = v; } __except (1) { return false; }
 	return true;
+}
+
+static void HorseRaces_Tick()
+{
+	if (!g_horseRaces) return;
+	static ULONGLONG nextCheck = 0;
+	const ULONGLONG now = GetTickCount64();
+	if (now < nextCheck) return;
+	nextCheck = now + 500;
+
+	if (NETWORK::NETWORK_IS_SESSION_ACTIVE() || NETWORK::NETWORK_IS_GAME_IN_PROGRESS()) return;
+	const Player player = PLAYER::PLAYER_ID();
+	const Ped ped = PLAYER::PLAYER_PED_ID();
+	if (!ENTITY::DOES_ENTITY_EXIST(ped)) return;
+	const int hour = TIME::GET_CLOCK_HOURS();
+	constexpr int table = 1310750, raceId = 27, race = table + 1 + raceId * 111;
+	constexpr int coords = table + 13358, slots = table + 13321, pending = 1327479;
+	constexpr int history = 17504 + 42 + 1 + raceId * 8;
+	constexpr uint32_t none = 0xFFFFFFFFu;
+	constexpr int32_t maxCooldown = 36000;
+	uint32_t remaining = 0;
+	static int previousClock = -1;
+	static int32_t previousCooldown = 0, pendingClockLimit = -1;
+	static uint32_t previousHistoryState = 0;
+	static Ped previousClockPed = 0;
+	static ULONGLONG previousClockSample = 0;
+	bool validCooldown = false;
+	if (RdG(history + 4, remaining) && static_cast<int32_t>(remaining) > 0)
+	{
+		auto matches = [](int index, uint32_t expected) {
+			uint32_t value = 0;
+			return RdG(index, value) && value == expected;
+		};
+		char scriptName[32] = {};
+		uint32_t historyState = 0;
+		if (matches(1572887 + 12, none) && matches(table, 120) && matches(coords, 892) &&
+			matches(slots, 4) && matches(race + 2, 3) && matches(race + 37, 11) &&
+			matches(race + 38, 8192) && matches(race + 44, 0x430C0000u) && matches(race + 62, 5400) &&
+			Satchel_Read(reinterpret_cast<uintptr_t>(getGlobalPtr(race + 40)), scriptName, sizeof(scriptName)) &&
+			memcmp(scriptName, "beat_horse_race", sizeof("beat_horse_race")) == 0 &&
+			matches(history + 6, 0) && matches(history + 7, 1) &&
+			RdG(history + 5, historyState) && historyState >= 1 && historyState < 7 &&
+			SCRIPT::_GET_NUMBER_OF_INSTANCES_OF_SCRIPT_WITH_NAME_HASH(Joaat("medium_update")) == 1 &&
+			SCRIPT::_GET_NUMBER_OF_INSTANCES_OF_SCRIPT_WITH_NAME_HASH(Joaat("beat_horse_race")) == 0 &&
+			matches(race + 48, 0))
+		{
+			validCooldown = true;
+			const int day = TIME::GET_CLOCK_DAY_OF_WEEK();
+			const int minute = TIME::GET_CLOCK_MINUTES();
+			const int second = TIME::GET_CLOCK_SECONDS();
+			const bool validClock = day >= 0 && day < 7 && hour >= 0 && hour < 24 &&
+				minute >= 0 && minute < 60 && second >= 0 && second < 60;
+			const int clock = validClock ? day * 86400 + hour * 3600 + minute * 60 + second : -1;
+			int32_t current = static_cast<int32_t>(remaining);
+			const bool continuous = validClock && previousClock >= 0 &&
+				previousClockPed == ped && previousHistoryState == historyState &&
+				now - previousClockSample <= 10000 && current <= previousCooldown;
+			if (!continuous) pendingClockLimit = -1;
+			else
+			{
+				int elapsed = clock - previousClock;
+				if (elapsed < -5 * 86400) elapsed += 7 * 86400;
+				if (elapsed < -300 || elapsed > 2 * 86400) pendingClockLimit = -1;
+				else
+				{
+					if (pendingClockLimit >= 0)
+						pendingClockLimit = (std::max<int32_t>)(0, pendingClockLimit - (previousCooldown - current));
+					if (elapsed > 300)
+					{
+						const int32_t limit = (std::max<int32_t>)(0, (std::min)(previousCooldown, maxCooldown) - elapsed);
+						pendingClockLimit = pendingClockLimit < 0 ? limit : (std::min)(pendingClockLimit, limit);
+					}
+				}
+			}
+			int32_t target = (std::min)(current, maxCooldown);
+			if (pendingClockLimit >= 0) target = (std::min)(target, pendingClockLimit);
+			if (PLAYER::IS_PLAYER_PLAYING(player) && !GAMEPLAY::GET_MISSION_FLAG() &&
+				matches(history + 4, remaining))
+			{
+				if (target == current || WrG(history + 4, static_cast<uint32_t>(target)))
+				{
+					current = target;
+					pendingClockLimit = -1;
+				}
+			}
+			previousClock = clock;
+			previousClockPed = ped;
+			previousHistoryState = historyState;
+			previousClockSample = now;
+			previousCooldown = current;
+		}
+	}
+	if (!validCooldown)
+	{
+		previousClock = -1;
+		pendingClockLimit = -1;
+	}
+
+	static const float points[11][3] = {
+		{1908.322f, -1583.275f, 42.6331f}, {-1738.734f, 391.4279f, 108.8374f},
+		{-1130.605f, 460.2371f, 56.677f}, {-1731.106f, -832.389f, 97.45f},
+		{-1555.696f, 153.446f, 104.902f}, {703.0021f, 1421.519f, 177.4066f},
+		{1481.706f, 1013.085f, 167.6041f}, {2159.43f, 444.6013f, 83.4389f},
+		{1688.494f, -1617.637f, 52.7785f}, {1548.366f, -1415.864f, 61.3286f},
+		{860.2926f, -890.3083f, 51.4971f}
+	};
+	const Vector3 pos = ENTITY::GET_ENTITY_COORDS(ped, TRUE, TRUE);
+	static Vector3 previousPos = {};
+	static ULONGLONG previousSample = 0;
+	const float stepX = pos.x - previousPos.x, stepY = pos.y - previousPos.y;
+	const float step2 = stepX * stepX + stepY * stepY;
+	const bool validStep = previousSample != 0 && now - previousSample <= 3000 && step2 <= 80.0f * 80.0f;
+	const Vector3 lastPos = previousPos;
+	previousPos = pos;
+	previousSample = now;
+	int closest = -1;
+	float distance2 = 350.0f * 350.0f;
+	static bool requested[11] = {};
+	for (int i = 0; i < 11; ++i)
+	{
+		const float dx = pos.x - points[i][0], dy = pos.y - points[i][1];
+		const float d2 = dx * dx + dy * dy;
+		if (d2 <= distance2) { closest = i; distance2 = d2; }
+		if (d2 > 350.0f * 350.0f) requested[i] = false;
+	}
+	if (closest < 0) return;
+
+	if (hour < 6 || hour >= 20) return;
+	if (!PLAYER::IS_PLAYER_PLAYING(player) || PED::IS_PED_INJURED(ped) ||
+		!PED::IS_PED_ON_MOUNT(ped) || PED::IS_PED_IN_COMBAT(ped, 0) || !CAM::IS_SCREEN_FADED_IN() ||
+		!PLAYER::IS_PLAYER_CONTROL_ON(player) || PLAYER::GET_PLAYER_WANTED_LEVEL(player) != 0 || GAMEPLAY::GET_MISSION_FLAG())
+		return;
+	if (SCRIPT::_GET_NUMBER_OF_INSTANCES_OF_SCRIPT_WITH_NAME_HASH(Joaat("beat_horse_race")) != 0)
+		return;
+	if (distance2 < 60.0f * 60.0f || distance2 > 240.0f * 240.0f)
+		return;
+	const float oldDx = lastPos.x - points[closest][0], oldDy = lastPos.y - points[closest][1];
+	const float oldDistance2 = oldDx * oldDx + oldDy * oldDy;
+	if (!validStep || sqrtf(oldDistance2) - sqrtf(distance2) < 0.2f)
+		return;
+	if (requested[closest]) return;
+	auto is = [](int index, uint32_t expected) {
+		uint32_t value = 0;
+		return RdG(index, value) && value == expected;
+	};
+	char name[32] = {};
+	if (!is(1572887 + 12, none) || !is(table, 120) || !is(coords, 892) || !is(slots, 4) ||
+		!is(race + 2, 3) || !is(race + 37, 11) || !is(race + 38, 8192) ||
+		!is(race + 44, 0x430C0000u) || !is(race + 62, 5400)) return;
+	if (!Satchel_Read(reinterpret_cast<uintptr_t>(getGlobalPtr(race + 40)), name, sizeof(name)) ||
+		memcmp(name, "beat_horse_race", sizeof("beat_horse_race")) != 0)
+		return;
+	for (int i = 0; i < 11; ++i)
+		for (int axis = 0; axis < 3; ++axis)
+		{
+			uint32_t bits = 0;
+			float value = 0.0f;
+			if (!RdG(coords + 1 + (259 + i) * 3 + axis, bits)) return;
+			memcpy(&value, &bits, sizeof(value));
+			if (!(fabsf(value - points[i][axis]) < 0.05f)) return;
+		}
+
+	const int activeRaceScripts = SCRIPT::_GET_NUMBER_OF_INSTANCES_OF_SCRIPT_WITH_NAME_HASH(Joaat("beat_horse_race"));
+	if (activeRaceScripts != 0) return;
+	if (!is(16, 0) || !is(18, 0) || !is(pending, none) || !is(pending + 3, 0) || !is(race + 48, 0) ||
+		!is(table + 16075, 0) || !is(table + 16076, 0) || !is(table + 16077, 0) ||
+		!is(table + 16103, 0) || !is(table + 16104, 0) || !is(table + 16105, 0) ||
+		!is(history + 6, 0) || !is(history + 7, 1)) return;
+	uint32_t cooldown = 0;
+	if (!RdG(history + 4, cooldown)) return;
+	if (static_cast<int32_t>(cooldown) > 0) return;
+	uint32_t state = 0;
+	if (!RdG(history + 5, state) || state < 1 || state >= 7) return;
+	uint32_t block = 0, flags = 0, pointFlags = 0;
+	if (!RdG(table + 16035, block) || !RdG(race + 1, flags) ||
+		!RdG(17504 + 12 + 1 + (259 + closest) / 31, pointFlags))
+		return;
+	if ((block & 1u) || (flags & 524288u) || (pointFlags & (1u << ((259 + closest) % 31))))
+		return;
+	const int controllers = SCRIPT::_GET_NUMBER_OF_INSTANCES_OF_SCRIPT_WITH_NAME_HASH(Joaat("medium_update"));
+	const int races = SCRIPT::_GET_NUMBER_OF_INSTANCES_OF_SCRIPT_WITH_NAME_HASH(Joaat("beat_horse_race"));
+	if (controllers != 1 || races != 0) return;
+
+	int slot = -1, occupied = 0;
+	for (int i = 0; i < 4; ++i)
+	{
+		uint32_t id = 0;
+		if (!RdG(slots + 1 + i * 9, id)) return;
+		if (id == none) { if (i && slot < 0) slot = i; }
+		else { if (id >= 120 || id == raceId) return; ++occupied; }
+	}
+	if (slot < 0 || occupied >= 3) return;
+
+	uint32_t previous[4] = {};
+	const int fields[4] = { pending + 1, pending + 2, pending + 10, table + 16075 };
+	const uint32_t values[4] = { static_cast<uint32_t>(player), static_cast<uint32_t>(slot), static_cast<uint32_t>(closest), 1 };
+	for (int i = 0; i < 4; ++i) if (!RdG(fields[i], previous[i])) return;
+	if (!is(pending, none) || !is(pending + 3, 0) || !is(table + 16075, 0)) return;
+	nextCheck = now + 1500;
+	int written = 0;
+	for (; written < 4; ++written)
+		if (!WrG(fields[written], values[written])) break;
+	if (written == 4 && WrG(pending, raceId))
+	{
+		requested[closest] = true;
+		return;
+	}
+	while (written > 0)
+	{
+		--written;
+		WrG(fields[written], previous[written]);
+	}
 }
 
 struct SlotInfo { bool ok; uint32_t state, breed, model, gender; };
@@ -5315,359 +5533,183 @@ static void RenameNewlyAcquired()
 	}
 }
 
-struct SavedOnlineHorse
+struct StallHorse
 {
-	int donor;
-	uint32_t breed, model, gender;
-	string name;
-	bool current = false;
+	uint32_t breed = 0, model = 0;
+	int ownerSlot = -1;
 };
 
-static constexpr char kOnlineHorseSection[] = "Stall";
-static constexpr char kLegacyHorseSection[] = "OnlineHorseRecovery";
-static vector<SavedOnlineHorse> g_savedOnlineHorses;
+using StallRecords = std::array<StallHorse, F_COUNT>;
+static StallRecords g_stall;
+static bool g_stallLoaded = false;
+static bool g_stallFormatDirty = false;
 
-static constexpr char kHorseHex[] = "0123456789ABCDEF";
-
-static void AppendHorseHex(string &out, unsigned char ch)
+static bool SameStallHorse(const StallHorse &a, const StallHorse &b)
 {
-	out += kHorseHex[ch >> 4];
-	out += kHorseHex[ch & 15];
+	return a.breed == b.breed && a.model == b.model && a.ownerSlot == b.ownerSlot;
 }
 
-static bool ReadHorseHex(const string &text, size_t offset, char &out)
+static bool ReadStallIni(const string &path, string &text)
 {
-	if (offset + 2 > text.size()) return false;
-	const char *high = strchr(kHorseHex, toupper(static_cast<unsigned char>(text[offset])));
-	const char *low = strchr(kHorseHex, toupper(static_cast<unsigned char>(text[offset + 1])));
-	if (!high || !low || !*high || !*low) return false;
-	out = static_cast<char>((high - kHorseHex) * 16 + (low - kHorseHex));
-	return out != '\0';
-}
-
-static string EncodeStallName(const string &name)
-{
-	string out;
-	for (size_t i = 0; i < name.size(); ++i)
+	ifstream in(path, ios::binary);
+	if (!in)
 	{
-		const unsigned char ch = static_cast<unsigned char>(name[i]);
-		if (ch < 32 || ch > 126 || ch == '%' || ch == '|' || ch == ';' || ch == '#' || ch == '"' ||
-			(ch == ' ' && (i == 0 || i == name.size() - 1)))
-		{
-			out += '%';
-			AppendHorseHex(out, ch);
-		}
-		else out += ch;
+		const DWORD attrs = GetFileAttributesA(path.c_str());
+		return attrs == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND;
 	}
-	return out;
+	char buffer[4096];
+	while (in.read(buffer, sizeof(buffer)) || in.gcount())
+		text.append(buffer, static_cast<size_t>(in.gcount()));
+	return in.eof() && !in.bad() && text.compare(0, 2, "\xFF\xFE") != 0 &&
+		text.compare(0, 2, "\xFE\xFF") != 0;
 }
 
-static bool DecodeStallNames(const string &value, vector<string> &names)
+static string StallIniHeader(const string &line)
 {
-	for (size_t start = 0;;)
-	{
-		const size_t end = value.find('|', start);
-		const string text = Trim(value.substr(start, end == string::npos ? end : end - start));
-		string name;
-		for (size_t i = 0; i < text.size(); ++i)
-		{
-			char ch = text[i];
-			if (ch == '%')
-			{
-				if (!ReadHorseHex(text, i + 1, ch)) return false;
-				i += 2;
-			}
-			name += ch;
-		}
-		if (name.empty() || name.size() > 63) return false;
-		names.push_back(std::move(name));
-		if (end == string::npos) return true;
-		start = end + 1;
-	}
+	if (line.empty() || line[0] != '[') return {};
+	const size_t end = line.find(']');
+	if (end == string::npos) return {};
+	const string suffix = Trim(line.substr(end + 1));
+	if (!suffix.empty() && suffix[0] != ';' && suffix[0] != '#') return {};
+	return line.substr(0, end + 1);
 }
 
-static string StallHorseKey(const SavedOnlineHorse &entry)
+static string FormatStallLabel(const OnlineModel &online, int donor)
 {
-	ostringstream key;
-	if (entry.gender <= 1)
-		key << "Donor_" << (entry.donor + 1) << '_' << (entry.gender == 1 ? 'M' : 'F');
-	else
-		key << "Horse_" << entry.donor << '_' << entry.gender;
-	key << '_' << uppercase << hex << entry.breed << (entry.gender <= 1 ? '-' : '_') << entry.model;
-	return key.str();
+	constexpr char prefix[] = "A_C_HORSE_";
+	const size_t prefixLength = sizeof(prefix) - 1;
+	const size_t start = online.name.compare(0, prefixLength, prefix) == 0 ? prefixLength : 0;
+	return online.name.substr(start) + " <- DONOR_" + to_string(donor + 1);
 }
 
-static bool ValidStallHorse(const SavedOnlineHorse &entry)
+static bool ReadStallRow(const string &line, StallRecords &records)
 {
-	return entry.donor >= 0 && entry.donor < F_COUNT && entry.breed && FindOnline(entry.model);
-}
-
-static bool ReadStallKey(const string &key, bool numericGender, int indexBase, bool currentKey,
-	SavedOnlineHorse &entry)
-{
-	string fields = key.substr(6);
-	for (char &ch : fields)
-		if (ch == '_' || (currentKey && ch == '-')) ch = ' ';
-	istringstream row(fields);
-	if (!(row >> entry.donor) || entry.donor < indexBase) return false;
-	entry.donor -= indexBase;
-	if (numericGender)
-	{
-		if (!(row >> entry.gender)) return false;
-	}
-	else
-	{
-		string gender;
-		if (!(row >> gender)) return false;
-		if (_stricmp(gender.c_str(), "M") == 0) entry.gender = 1;
-		else if (_stricmp(gender.c_str(), "F") == 0) entry.gender = 0;
-		else return false;
-	}
-	if (!(row >> hex >> entry.breed >> entry.model)) return false;
-	row >> ws;
-	return row.eof() && ValidStallHorse(entry) &&
-		(!currentKey || _stricmp(key.c_str(), StallHorseKey(entry).c_str()) == 0);
-}
-
-static const SavedOnlineHorse *FindSavedOnlineHorse(int donor, uint32_t gender, const string &name)
-{
-	for (const auto &entry : g_savedOnlineHorses)
-		if (entry.donor == donor && entry.gender == gender && SameName(entry.name, name))
-			return &entry;
-	return nullptr;
-}
-
-static bool SameStallRecord(const SavedOnlineHorse &a, const SavedOnlineHorse &b)
-{
-	return a.donor == b.donor && a.gender == b.gender && a.breed == b.breed && a.model == b.model;
-}
-
-static bool HasCurrentStallRecord(const SavedOnlineHorse &entry)
-{
-	for (const auto &saved : g_savedOnlineHorses)
-		if (saved.current && SameStallRecord(saved, entry)) return true;
-	return false;
-}
-
-static bool ReadHorseIniSection(const string &ini, const char *name, vector<char> &section)
-{
-	section.resize(4096);
-	for (;;)
-	{
-		const DWORD size = static_cast<DWORD>(section.size());
-		if (GetPrivateProfileSectionA(name, section.data(), size, ini.c_str()) < size - 2)
-			return true;
-		if (section.size() >= 1024 * 1024) return false;
-		section.resize(section.size() * 2);
-	}
-}
-
-static constexpr char kStallDonorIndexKey[] = "DonorIndexBase";
-
-static const char *CoatLabelFor(const string &modelName);
-
-static string StallBreedAndCoat(uint32_t model)
-{
-	const auto *online = FindOnline(model);
-	if (!online) return {};
-	const string breedKey = BreedSuffix(online->name);
-	const size_t prefixSize = sizeof("A_C_HORSE_") - 1;
-	const size_t coatStart = online->name.find('_', prefixSize);
-	const char *label = CoatLabelFor(online->name);
-	string breed = LocalizedBreedName(breedKey);
-	if (breed.empty()) breed = breedKey;
-	string coat;
-	if (label && invoke<BOOL>(0x73C258C68D6F55B6ull, label) != FALSE)
-		coat = TrimText(invoke<const char *>(0xCFEDCCAD3C5BA90Dull, label));
-	if (coat.empty() && coatStart != string::npos) coat = online->name.substr(coatStart + 1);
-	return EncodeStallName(breed + " (" + coat + ")");
-}
-
-static bool MergeOldStallAliases(const SavedOnlineHorse &entry, const string &path)
-{
-	const string key = StallHorseKey(entry);
-	vector<char> current(256);
-	for (;;)
-	{
-		const DWORD size = static_cast<DWORD>(current.size());
-		if (GetPrivateProfileStringA(kOnlineHorseSection, key.c_str(), "", current.data(), size, path.c_str()) < size - 1)
-			break;
-		if (current.size() >= 1024 * 1024) return false;
-		current.resize(current.size() * 2);
-	}
-
-	const string stored(current.data());
-	const size_t label = stored.find('#');
-	string value = Trim(stored.substr(0, label));
-	vector<string> names;
-	if (!value.empty() && !DecodeStallNames(value, names)) return false;
-	bool known = false;
-	for (const auto &name : names)
-		if (SameName(name, entry.name)) { known = true; break; }
-
-	if (!known)
-	{
-		if (!value.empty()) value += " | ";
-		value += EncodeStallName(entry.name);
-	}
-
-	if (value == stored) return true;
-	return WritePrivateProfileStringA(kOnlineHorseSection, key.c_str(), value.c_str(), path.c_str()) != 0;
-}
-
-static bool ReadLegacyHorse(const string &key, const char *value, SavedOnlineHorse &entry)
-{
-	istringstream row(value);
-	string encoded;
-	if (!(row >> entry.donor >> hex >> entry.breed >> entry.model >> entry.gender >> encoded) ||
-		!ValidStallHorse(entry) || encoded.empty() || encoded.size() > 126 || encoded.size() % 2)
+	istringstream row(line.substr(0, line.find_first_of(";#")));
+	int index;
+	uint32_t donorBreed, donorModel;
+	StallHorse horse;
+	if (!(row >> index >> hex >> horse.breed >> horse.model >> donorBreed >> donorModel >> dec >> horse.ownerSlot))
 		return false;
 	row >> ws;
-	if (!row.eof()) return false;
-
-	string oldKey = "Horse_" + to_string(entry.donor) + "_" + to_string(entry.gender) + "_";
-	for (size_t i = 0; i < encoded.size(); i += 2)
-	{
-		char ch;
-		if (!ReadHorseHex(encoded, i, ch)) return false;
-		entry.name += ch;
-		AppendHorseHex(oldKey, static_cast<unsigned char>(tolower(static_cast<unsigned char>(ch))));
-	}
-	return _stricmp(key.c_str(), oldKey.c_str()) == 0;
-}
-
-static void MigrateOnlineHorseRecords(const string &ini, const vector<char> &legacy)
-{
-	bool allMigrated = true;
-	for (const char *line = legacy.data(); *line; line += strlen(line) + 1)
-	{
-		const char *separator = strchr(line, '=');
-		SavedOnlineHorse entry = {};
-		if (!separator || !ReadLegacyHorse(string(line, separator), separator + 1, entry))
-		{
-			allMigrated = false;
-			continue;
-		}
-		if (HasCurrentStallRecord(entry)) continue;
-		if (const auto *saved = FindSavedOnlineHorse(entry.donor, entry.gender, entry.name))
-		{
-			if (!SameStallRecord(*saved, entry)) allMigrated = false;
-			continue;
-		}
-		if (!MergeOldStallAliases(entry, ini)) allMigrated = false;
-		g_savedOnlineHorses.push_back(std::move(entry));
-	}
-	if (allMigrated && legacy[0])
-		WritePrivateProfileStringA(kLegacyHorseSection, nullptr, nullptr, ini.c_str());
-}
-
-enum class StallKeyFormat { Current, Donor, Pending, Horse };
-
-static bool LoadStallRecords(const string &ini, const vector<char> &section, StallKeyFormat format, int indexBase)
-{
-	const bool numericGender = format == StallKeyFormat::Horse;
-	const bool pending = format == StallKeyFormat::Pending;
-	const bool currentKey = format == StallKeyFormat::Current;
-	const char *prefix = numericGender ? "Horse_" : pending ? "Pending_Donor_" : "Donor_";
-	const size_t prefixSize = strlen(prefix);
-	bool allMigrated = true;
-	for (const char *line = section.data(); *line; line += strlen(line) + 1)
-	{
-		const char *separator = strchr(line, '=');
-		if (!separator || static_cast<size_t>(separator - line) < prefixSize ||
-			_strnicmp(line, prefix, prefixSize) != 0) continue;
-		const string key(line, separator);
-		const string recordKey = pending ? key.substr(sizeof("Pending_") - 1) : key;
-		if (!numericGender && (recordKey.find('-') != string::npos) != currentKey) continue;
-
-		SavedOnlineHorse entry = {};
-		vector<string> names;
-		const string value(separator + 1);
-		if (!ReadStallKey(recordKey, numericGender, indexBase, currentKey, entry))
-		{
-			allMigrated = false;
-			continue;
-		}
-		const size_t label = value.find('#');
-		const bool supportsCurrentValue = currentKey || (numericGender && entry.gender > 1);
-		const string prefix = supportsCurrentValue && label == string::npos ? StallBreedAndCoat(entry.model) + " | " : string();
-		entry.current = !prefix.empty() && value.compare(0, prefix.size(), prefix) == 0 &&
-			value.find('|', prefix.size()) == string::npos;
-		if (!DecodeStallNames(entry.current ? value.substr(prefix.size()) : value.substr(0, label), names))
-		{
-			allMigrated = false;
-			continue;
-		}
-		const bool renameKey = !currentKey && entry.gender <= 1;
-		bool migrated = renameKey;
-		const bool alreadyCurrent = !currentKey && HasCurrentStallRecord(entry);
-		for (const auto &name : names)
-		{
-			if (alreadyCurrent) break;
-			const auto *saved = FindSavedOnlineHorse(entry.donor, entry.gender, name);
-			if (saved && !SameStallRecord(*saved, entry))
-			{
-				migrated = false;
-				continue;
-			}
-			entry.name = name;
-			if (renameKey && !MergeOldStallAliases(entry, ini)) migrated = false;
-			if (!saved) g_savedOnlineHorses.push_back(entry);
-		}
-		if (renameKey && (!migrated || !WritePrivateProfileStringA(kOnlineHorseSection, key.c_str(), nullptr, ini.c_str())))
-			allMigrated = false;
-	}
-	return allMigrated;
+	if (!row.eof() || index < 0 || index >= F_COUNT || !horse.breed ||
+		horse.ownerSlot < 0 || horse.ownerSlot >= kSlots || records[index].model ||
+		DonorOfPair(donorBreed, donorModel) != index)
+		return false;
+	const auto *online = FindOnline(horse.model);
+	if (!online) return false;
+	const size_t label = line.find(';');
+	if (label == string::npos || Trim(line.substr(label + 1)) != FormatStallLabel(*online, index))
+		g_stallFormatDirty = true;
+	records[index] = horse;
+	return true;
 }
 
 static bool LoadOnlineHorseMap()
 {
-	static bool loaded = false;
-	if (loaded) return true;
-	const string ini = GetIniPath();
-	vector<char> section, legacy;
-	if (!ReadHorseIniSection(ini, kOnlineHorseSection, section) ||
-		!ReadHorseIniSection(ini, kLegacyHorseSection, legacy)) return false;
-
-	char oldIndex[16] = {};
-	GetPrivateProfileStringA(kOnlineHorseSection, kStallDonorIndexKey, "", oldIndex, sizeof(oldIndex), ini.c_str());
-	LoadStallRecords(ini, section, StallKeyFormat::Current, 1);
-	const bool donorsMigrated = LoadStallRecords(ini, section, StallKeyFormat::Donor, strcmp(oldIndex, "1") == 0 ? 1 : 0);
-	const bool pendingMigrated = LoadStallRecords(ini, section, StallKeyFormat::Pending, 0);
-	if (oldIndex[0] && donorsMigrated && pendingMigrated)
-		WritePrivateProfileStringA(kOnlineHorseSection, kStallDonorIndexKey, nullptr, ini.c_str());
-
-	LoadStallRecords(ini, section, StallKeyFormat::Horse, 0);
-	MigrateOnlineHorseRecords(ini, legacy);
-	loaded = true;
+	if (g_stallLoaded) return true;
+	string text;
+	if (!ReadStallIni(GetIniPath(), text)) return false;
+	if (text.compare(0, 3, "\xEF\xBB\xBF") == 0) text.erase(0, 3);
+	StallRecords records{};
+	istringstream ini(text);
+	string line;
+	bool inStall = false, found = false;
+	while (getline(ini, line))
+	{
+		line = Trim(line);
+		const string header = StallIniHeader(line);
+		if (!header.empty())
+		{
+			inStall = _stricmp(header.c_str(), "[Stall]") == 0;
+			if (inStall && found) return false;
+			if (inStall) found = true;
+			continue;
+		}
+		if (!inStall || line.empty() || line[0] == ';' || line[0] == '#') continue;
+		if (line[0] < '0' || line[0] > '9') continue;
+		if (!ReadStallRow(line, records)) return false;
+	}
+	g_stall = records;
+	g_stallLoaded = true;
 	return true;
 }
 
-static bool SaveOnlineHorseMapping(SavedOnlineHorse entry)
+static string FormatStallSection(const StallRecords &records, const string &newline)
 {
-	if (!LoadOnlineHorseMap() || entry.name.empty() || entry.name.size() > 63) return false;
-	if (const auto *saved = FindSavedOnlineHorse(entry.donor, entry.gender, entry.name))
+	string section = "[Stall]" + newline;
+	for (int donor = 0; donor < F_COUNT; ++donor)
 	{
-		if (!SameStallRecord(*saved, entry)) return false;
-		if (saved->current && saved->name == entry.name) return true;
+		const auto &horse = records[donor];
+		const auto *online = FindOnline(horse.model);
+		if (!online) continue;
+		const auto &source = kDonors[donor];
+		char row[80];
+		snprintf(row, sizeof(row), "%d %08X %08X %08X %08X %d",
+			donor, horse.breed, horse.model, source.breed, source.model, horse.ownerSlot);
+		section += string(row) + "  ; " + FormatStallLabel(*online, donor) + newline;
 	}
-	const string key = StallHorseKey(entry);
-	const string value = StallBreedAndCoat(entry.model) + " | " + EncodeStallName(entry.name);
-	const string ini = GetIniPath();
-	if (!WritePrivateProfileStringA(kOnlineHorseSection, key.c_str(), value.c_str(), ini.c_str()))
+	return section;
+}
+
+static bool SaveStallRecords(const StallRecords &records)
+{
+	if (!g_stallFormatDirty && equal(g_stall.begin(), g_stall.end(), records.begin(), SameStallHorse))
+		return true;
+
+	const string path = GetIniPath();
+	string original;
+	if (!ReadStallIni(path, original)) return false;
+	const string newline = original.find("\n") != string::npos && original.find("\r\n") == string::npos ? "\n" : "\r\n";
+	const string section = FormatStallSection(records, newline);
+	const size_t bomSize = original.compare(0, 3, "\xEF\xBB\xBF") == 0 ? 3 : 0;
+	size_t pos = bomSize;
+	string updated = original.substr(0, pos);
+	bool inStall = false, replaced = false;
+	while (pos < original.size())
+	{
+		const size_t eol = original.find('\n', pos);
+		const size_t end = eol == string::npos ? original.size() : eol + 1;
+		const string line = original.substr(pos, end - pos);
+		const string header = StallIniHeader(Trim(line));
+		if (!header.empty())
+		{
+			inStall = _stricmp(header.c_str(), "[Stall]") == 0;
+			if (inStall && !replaced)
+			{
+				updated += section;
+				replaced = true;
+			}
+		}
+		if (!inStall) updated += line;
+		pos = end;
+	}
+	if (!replaced)
+	{
+		if (updated.size() > bomSize && updated.back() != '\n') updated += newline;
+		updated += section;
+	}
+
+	const string temporary = path + ".stall.tmp";
+	HANDLE file = CreateFileA(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (file == INVALID_HANDLE_VALUE) return false;
+	DWORD bytes = 0;
+	const bool written = updated.size() <= MAXDWORD &&
+		WriteFile(file, updated.data(), static_cast<DWORD>(updated.size()), &bytes, nullptr) &&
+		bytes == updated.size() && FlushFileBuffers(file);
+	CloseHandle(file);
+	if (!written || !MoveFileExA(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+	{
+		DeleteFileA(temporary.c_str());
 		return false;
-	for (auto it = g_savedOnlineHorses.begin(); it != g_savedOnlineHorses.end();)
-	{
-		if (SameStallRecord(*it, entry)) it = g_savedOnlineHorses.erase(it);
-		else ++it;
 	}
-	entry.current = true;
-	g_savedOnlineHorses.push_back(std::move(entry));
+	g_stall = records;
+	g_stallFormatDirty = false;
 	return true;
 }
 
 static bool MapOnlineDonors(const SlotInfo (&slots)[kSlots])
 {
+	if (!LoadOnlineHorseMap()) return false;
 	int holder[F_COUNT];
 	for (int &slot : holder) slot = -1;
 	for (int i = 0; i < kSlots; ++i)
@@ -5677,51 +5719,36 @@ static bool MapOnlineDonors(const SlotInfo (&slots)[kSlots])
 		const int donor = DonorOfPair(slots[i].breed, slots[i].model);
 		if (donor >= 0) holder[donor] = holder[donor] == -1 ? i : -2;
 	}
-
-	for (int donor = 0; donor < F_COUNT; ++donor)
+	StallRecords records = g_stall;
+	for (int d = 0; d < F_COUNT; ++d)
 	{
-		const int i = holder[donor];
+		const int i = holder[d];
 		if (i == -1) continue;
-		MapEntry &map = g_map[donor];
-		if (i < 0)
+		MapEntry &map = g_map[d];
+		if (i < 0 || !records[d].model)
 		{
 			map = MapEntry{};
 			continue;
 		}
-		const string name = ReadName(i);
-		if (map.valid && map.gender == slots[i].gender && SameName(map.name, name))
+		if (!(g_donorMode && map.valid && map.realBreed == records[d].breed && map.realModel == records[d].model) &&
+			records[d].ownerSlot != i)
 		{
-			map.ownerSlot = i;
-			const Ped ped = SlotPed(i);
-			if (ped) map.ped = ped;
-			SaveOnlineHorseMapping({donor, map.realBreed, map.realModel, map.gender, name});
+			map = MapEntry{};
 			continue;
 		}
-		const Ped ped = SlotPed(i);
-		if (g_donorMode && map.valid && map.ownerSlot == i && map.gender == slots[i].gender &&
-			ped && map.ped == ped && !name.empty())
-		{
-			if (SaveOnlineHorseMapping({donor, map.realBreed, map.realModel, map.gender, name}))
-			{
-				map.name = name;
-				continue;
-			}
-			if (WritePair(i, map.realBreed, map.realModel)) continue;
-		}
-		if (const auto *entry = FindSavedOnlineHorse(donor, slots[i].gender, name))
-		{
-			map = {true, entry->breed, entry->model, i, entry->gender, name, SlotPed(i)};
-			SaveOnlineHorseMapping({donor, map.realBreed, map.realModel, map.gender, name});
-			continue;
-		}
-
-		map = MapEntry{};
+		map.valid = true;
+		map.realBreed = records[d].breed;
+		map.realModel = records[d].model;
+		map.ownerSlot = i;
+		records[d].ownerSlot = i;
 	}
-	return true;
+	return SaveStallRecords(records);
 }
 
 static bool ReadOnlineSlots(SlotInfo (&slots)[kSlots])
 {
+	uint32_t count = 0;
+	if (!RdG(kArrayHeader, count) || count != kSlots) return false;
 	for (int i = 0; i < kSlots; ++i)
 	{
 		slots[i] = ReadSlot(i);
@@ -5730,10 +5757,18 @@ static bool ReadOnlineSlots(SlotInfo (&slots)[kSlots])
 	return true;
 }
 
-static void ConvertOnlineSlots()
+static void PreserveOnlineHorseNickname(int slot, const OnlineModel &om)
+{
+	string current = ReadName(slot);
+	if (!current.empty()) return;
+	string correctName = LocalizedBreedName(BreedSuffix(om.name));
+	if (!correctName.empty()) WriteNameForce(slot, correctName);
+}
+
+static bool ConvertOnlineSlots()
 {
 	SlotInfo slots[kSlots];
-	if (!LoadOnlineHorseMap() || !ReadOnlineSlots(slots) || !MapOnlineDonors(slots)) return;
+	if (!ReadOnlineSlots(slots) || !MapOnlineDonors(slots)) return false;
 	bool occupied[F_COUNT] = {};
 	for (const auto &slot : slots)
 	{
@@ -5741,68 +5776,78 @@ static void ConvertOnlineSlots()
 		for (int d = 0; d < F_COUNT; ++d)
 			if (slot.model == kDonors[d].model) occupied[d] = true;
 	}
-
+	const StallRecords previous = g_stall;
+	StallRecords records = previous;
+	int planned[F_COUNT];
+	for (int &slot : planned) slot = -1;
 	for (int i = 0; i < kSlots; ++i)
 	{
 		const auto &slot = slots[i];
 		if (!slot.state) continue;
 		const auto *model = FindOnline(slot.model);
 		if (!model) continue;
-
-		string name = ReadName(i);
-		const string defaultName = DefaultHorseName();
-		if (name.empty() || (!defaultName.empty() && SameName(name, defaultName)))
-		{
-			const string label = LocalizedBreedName(BreedSuffix(model->name));
-			if (!label.empty())
-			{
-				WriteNameForce(i, label);
-				name = ReadName(i);
-			}
-		}
-		if (name.empty() || (!defaultName.empty() && SameName(name, defaultName))) continue;
-
 		const uint32_t breed = slot.breed ? slot.breed : model->breed;
-		int pick = -1;
+		int pick = -1, best = -1;
 		for (int d = 0; d < F_COUNT; ++d)
 		{
 			if (occupied[d]) continue;
-			const auto *saved = FindSavedOnlineHorse(d, slot.gender, name);
-			if (saved && (saved->model != slot.model || saved->breed != breed)) continue;
-			if (pick < 0 || saved) pick = d;
-			if (saved) break;
+			const auto &saved = records[d];
+			int priority = 0;
+			if (saved.model == slot.model && saved.breed == breed)
+				priority = saved.ownerSlot == i ? 4 : 3;
+			else if (!saved.model) priority = 2;
+			else if (saved.ownerSlot < 0 || !slots[saved.ownerSlot].state ||
+				slots[saved.ownerSlot].model != saved.model || slots[saved.ownerSlot].breed != saved.breed)
+				priority = 1;
+			if (priority > best) { pick = d; best = priority; }
 		}
-		if (pick < 0 || !SaveOnlineHorseMapping({pick, breed, slot.model, slot.gender, name})) continue;
-		if (!WritePair(i, kDonors[pick].breed, kDonors[pick].model)) continue;
-
+		if (pick < 0) continue;
 		occupied[pick] = true;
-		g_map[pick] = {true, breed, slot.model, i, slot.gender, name, SlotPed(i)};
+		planned[pick] = i;
+		records[pick] = {breed, slot.model, i};
 	}
+	if (!SaveStallRecords(records)) return false;
+	bool changed = false;
+	for (int d = 0; d < F_COUNT; ++d)
+	{
+		const int i = planned[d];
+		if (i < 0) continue;
+		const auto current = ReadSlot(i);
+		if (current.ok && current.state && current.breed == slots[i].breed && current.model == slots[i].model)
+		{
+			const auto *online = FindOnline(current.model);
+			if (online) PreserveOnlineHorseNickname(i, *online);
+		}
+		if (!current.ok || !current.state || current.breed != slots[i].breed || current.model != slots[i].model ||
+			!WritePair(i, kDonors[d].breed, kDonors[d].model))
+		{
+			records[d] = previous[d];
+			changed = true;
+			continue;
+		}
+		g_map[d].valid = true;
+		g_map[d].realBreed = records[d].breed;
+		g_map[d].realModel = records[d].model;
+		g_map[d].ownerSlot = i;
+	}
+	if (changed) SaveStallRecords(records);
+	return true;
 }
 
-static void ToReal()
+static bool ToReal()
 {
 	SlotInfo slots[kSlots];
-	if (!ReadOnlineSlots(slots) || !MapOnlineDonors(slots)) return;
+	if (!ReadOnlineSlots(slots) || !MapOnlineDonors(slots)) return false;
+	bool restored = true;
 	for (int d = 0; d < F_COUNT; ++d)
 	{
 		const auto &map = g_map[d];
 		if (!map.valid || map.ownerSlot < 0 || map.ownerSlot >= kSlots) continue;
 		const auto &slot = slots[map.ownerSlot];
-		if (slot.state && DonorOfPair(slot.breed, slot.model) == d)
-			WritePair(map.ownerSlot, map.realBreed, map.realModel);
+		if (slot.state && DonorOfPair(slot.breed, slot.model) == d &&
+			!WritePair(map.ownerSlot, map.realBreed, map.realModel)) restored = false;
 	}
-}
-
-static void EnterDonorMode()
-{
-	g_donorMode = true;
-}
-
-static void ExitDonorMode()
-{
-	ToReal();
-	g_donorMode = false;
+	return restored;
 }
 
 static int DonorOfPair(uint32_t breed, uint32_t model)
@@ -7439,10 +7484,6 @@ void OnlineHorses_Init()
 	for (const char *name : kOnlineModels)
 		g_online.push_back({ Joaat(name), BreedOf(name), name });
 
-	LoadOnlineHorseMap();
-	ToReal();
-	RenameNewlyAcquired();
-
 	g_enabled = true;
 }
 
@@ -7453,74 +7494,75 @@ static bool StableShopUiActive()
 		if (DbValid(invoke<Any>(0x0C827D175F1292F2ull, paths[i]))) return true;
 	return false;
 }
-static bool AnyOnlineHorseOwned()
-{
-	for (int i = 0; i < kSlots; i++)
-	{
-		SlotInfo s = ReadSlot(i);
-		if (s.ok && s.state != 0 && (FindOnline(s.model) || DonorOfPair(s.breed, s.model) >= 0)) return true;
-	}
-	return false;
-}
-
-void OnlineHorses_Tick(bool nearStable)
+void OnlineHorses_Tick(bool)
 {
 	static DWORD lastPoll = 0;
-	DWORD now = GetTickCount();
-
-	const bool pause = UI::IS_PAUSE_MENU_ACTIVE() != 0;
-	if (g_enabled && pause && g_donorMode && !DLC2::GET_IS_LOADING_SCREEN_ACTIVE()) ExitDonorMode();
-
-	if (now - lastPoll < 200)
+	static DWORD lastAttempt = 0;
+	static bool handledStable = false;
+	static bool wasLoading = true;
+	static const Hash stableScript = Joaat("shop_horse_shop_sp");
+	static const Hash shopMenu = Joaat("SHOP_MENU");
+	if (DLC2::GET_IS_LOADING_SCREEN_ACTIVE() || NETWORK::NETWORK_IS_SESSION_ACTIVE() ||
+		NETWORK::NETWORK_IS_GAME_IN_PROGRESS())
 	{
-		if (g_enabled)
+		if (!wasLoading)
 		{
-			ApplyStableHudSafe(!pause);
-			ApplyApocalypseVisuals();
+			g_donorMode = false;
+			for (auto &entry : g_map) entry = MapEntry{};
+			g_stallLoaded = false;
+			g_stallFormatDirty = false;
+			handledStable = false;
+			wasLoading = true;
 		}
+		return;
+	}
+	if (wasLoading && !PLAYER::IS_PLAYER_PLAYING(PLAYER::PLAYER_ID())) return;
+	OnlineHorses_Init();
+	if (!g_enabled) return;
+	const bool pause = UI::IS_PAUSE_MENU_ACTIVE() != 0;
+	const DWORD now = GetTickCount();
+	uint32_t mode = UINT32_MAX;
+	const bool accepted = RdG(kAcceptedHorseShop, mode) && mode == 0 &&
+		SCRIPT::_GET_NUMBER_OF_INSTANCES_OF_SCRIPT_WITH_NAME_HASH(stableScript) > 0;
+	const bool open = (accepted || g_donorMode) && UIAPPS::_0x4E511D093A86AD49(shopMenu);
+	if (!accepted && !open) handledStable = false;
+	const bool canEnter = accepted && !open && !pause && !handledStable && !g_donorMode && now - lastAttempt >= 50;
+	const bool mustRestore = g_donorMode && !accepted && !open;
+	if (now - lastPoll < 200 && !canEnter && !mustRestore)
+	{
+		ApplyStableHudSafe(!pause);
+		ApplyApocalypseVisuals();
 		return;
 	}
 	lastPoll = now;
-
-	if (DLC2::GET_IS_LOADING_SCREEN_ACTIVE())
+	SlotInfo slots[kSlots];
+	if (!ReadOnlineSlots(slots)) return;
+	if (wasLoading)
 	{
+		LoadOnlineHorseMap();
+		wasLoading = false;
+	}
+	if (mustRestore)
+	{
+		if (!ToReal()) return;
 		g_donorMode = false;
-		for (auto &entry : g_map) entry = MapEntry{};
-		return;
 	}
-	OnlineHorses_Init();
-	if (!g_enabled) return;
-	if (!g_donorMode) ToReal();
-
-	RenameNewlyAcquired();
-
-	static DWORD calmSince = 0;
-	bool ctrlOn = PLAYER::IS_PLAYER_CONTROL_ON(PLAYER::PLAYER_ID()) != 0;
-	int approachStable = GetStableApproachAtPlayerPos(12.0f);
-	bool shopUi = StableShopUiActive() && AnyOnlineHorseOwned();
-	bool stableContext = nearStable || approachStable >= 0 || shopUi;
-	bool want = stableContext && !pause;
-	if (pause)
+	else if (!g_donorMode && !open && !accepted)
+		ToReal();
+	if (canEnter)
 	{
-		calmSince = 0;
-		if (g_donorMode) ExitDonorMode();
-	}
-	else if (!g_donorMode)
-	{
-		if (want) EnterDonorMode();
-	}
-	else
-	{
-		if (want) calmSince = 0;
-		else if (!calmSince) calmSince = now;
-		if (calmSince && now - calmSince >= 1800)
+		lastAttempt = now;
+		if (ConvertOnlineSlots())
 		{
-			ExitDonorMode();
-			calmSince = 0;
+			g_donorMode = true;
+			handledStable = true;
 		}
 	}
-	if (g_donorMode) ConvertOnlineSlots();
-	MapPrune(ctrlOn && !pause);
+	else if (g_donorMode)
+		MapOnlineDonors(slots);
+
+	RenameNewlyAcquired();
+	MapPrune(PLAYER::IS_PLAYER_CONTROL_ON(PLAYER::PLAYER_ID()) && !pause);
 	RetireDonorActiveHorse();
 	RetireMappedDonorPeds();
 	ApplyStableHudSafe(!pause);
@@ -10123,8 +10165,21 @@ namespace StableUnlocker
 		return earlyOffer;
 	}
 
+	static bool IsDonorItem(uint32_t item)
+	{
+		for (const auto &donor : kDonors)
+			if (item == donor.breed || item == donor.model) return true;
+		return item == joaat_hash("HORSE_BREED_MURFREEBROOD_MANGE_01") ||
+			item == joaat_hash("HORSE_BREED_MURFREEBROOD_MANGE_02") ||
+			item == joaat_hash("HORSE_BREED_MURFREEBROOD_MANGE_03") ||
+			item == joaat_hash("HORSE_BREED_TENNESSEEWALKER_CHESTNUT");
+	}
+
 	static bool IsEarlyPurchase(uint32_t item, uint32_t region)
 	{
+		if (!item || !region || IsDonorItem(item)) return false;
+		if (!KnownStockRule(item) && std::none_of(s_allowedRules.begin(), s_allowedRules.end(),
+			[=](const ProgressionRule &rule) { return rule.item == item; })) return false;
 		bool known = false;
 		const bool early = ReadEarlyPurchase(item, region, known);
 		if (known || !region || IsBonusHorse(item)) return early;
@@ -10204,7 +10259,7 @@ namespace StableUnlocker
 		const auto &script = ScriptState<Script>();
 		if (!script.active || !g_stableUnlocker) return;
 		const bool returned = ctx->m_ReturnValue && *static_cast<const uint32_t *>(ctx->m_ReturnValue);
-		if (!returned || !rule) return;
+		if (!returned || !rule || !item || IsDonorItem(item)) return;
 
 		const auto type = static_cast<uint32_t>(rule[0]);
 		const auto target = static_cast<uint32_t>(rule[1]);
