@@ -28,7 +28,7 @@ static void SniperHook_SetDisguised(bool disguised);
 void SniperHook_Shutdown();
 
 void OnlineHorses_Init();
-void OnlineHorses_Tick(bool nearStable);
+void OnlineHorses_Tick();
 void StoryHorseRename_Tick();
 static void BountyFreeRoam_Tick();
 static void NoForcedHolstering_Tick();
@@ -124,7 +124,6 @@ int g_altF4 = 1;
 int g_fps = 0;
 int g_gps = 0;
 int g_fog_of_War = 0;
-int g_scanner = 0;
 int g_kmh = 0;
 int g_clear_All_Bounties_and_Lockdown_Areas = 0;
 int g_noForcedHolstering = 0;
@@ -504,17 +503,18 @@ static Ped SpawnOneHorse(const SpawnEntry &s, int forceGender = -1)
 
 static bool FindModelNearby(DWORD modelHash, float range, const Vector3 &playerCoords, Vector3 &outPos)
 {
+	if (DLC2::GET_IS_LOADING_SCREEN_ACTIVE()) return false;
 	{
-		int buf[32 + 1];
+		int buf[32 + 1] = {};
 		buf[0] = 32;
 		Ped playerPed = PLAYER::PLAYER_PED_ID();
-		if (ENTITY::DOES_ENTITY_EXIST(playerPed))
+		if (playerPed && ENTITY::DOES_ENTITY_EXIST(playerPed))
 		{
 			int count = PED::GET_PED_NEARBY_PEDS(playerPed, buf, -1, -1);
 			for (int i = 0; i < count && i < 32; i++)
 			{
 				Ped ped = (Ped)buf[i + 1];
-				if (ENTITY::DOES_ENTITY_EXIST(ped) && !ENTITY::IS_ENTITY_DEAD(ped))
+				if (ped && ENTITY::DOES_ENTITY_EXIST(ped) && !ENTITY::IS_ENTITY_DEAD(ped))
 				{
 					bool match = false;
 					if (modelHash == 0)
@@ -539,9 +539,9 @@ static bool FindModelNearby(DWORD modelHash, float range, const Vector3 &playerC
 	}
 	if (modelHash != 0)
 	{
-		Entity target;
+		Entity target = 0;
 		if (PLAYER::IS_PLAYER_TARGETTING_ANYTHING(PLAYER::PLAYER_ID())
-			&& PLAYER::GET_PLAYER_TARGET_ENTITY(PLAYER::PLAYER_ID(), &target)
+			&& PLAYER::GET_PLAYER_TARGET_ENTITY(PLAYER::PLAYER_ID(), &target) && target
 			&& ENTITY::DOES_ENTITY_EXIST(target)
 			&& !ENTITY::IS_ENTITY_DEAD(target)
 			&& ENTITY::GET_ENTITY_MODEL(target) == modelHash)
@@ -658,44 +658,6 @@ static int GetStableAtPlayerPos()
 	return -1;
 }
 
-static int GetStableApproachAtPlayerPos(float activationRadius)
-{
-	Ped playerPed = PLAYER::PLAYER_PED_ID();
-	if (!ENTITY::DOES_ENTITY_EXIST(playerPed)) return -1;
-	Vector3 coords = ENTITY::GET_ENTITY_COORDS(playerPed, TRUE, TRUE);
-	const float r2 = activationRadius * activationRadius;
-	for (int i = 0; i < (int)g_stables.size(); i++)
-	{
-		auto &z = g_stables[i];
-		if (z.isNpcMode)
-		{
-			Vector3 npcPos;
-			bool found = false;
-			if (z.hasZonePos)
-			{
-				Vector3 center; center.x = z.x; center.y = z.y; center.z = z.z;
-				found = FindModelNearby(z.modelHash, z.range, center, npcPos);
-			}
-			else
-				found = FindModelNearby(z.modelHash, activationRadius, coords, npcPos);
-			if (!found) continue;
-			float dx = coords.x - npcPos.x, dy = coords.y - npcPos.y, dz = coords.z - npcPos.z;
-			if (dx*dx + dy*dy + dz*dz <= r2) return i;
-		}
-		else
-		{
-			float dx = fabsf(coords.x - z.x) - z.range;
-			float dy = fabsf(coords.y - z.y) - z.range;
-			float dz = fabsf(coords.z - z.z) - z.range;
-			if (dx < 0.0f) dx = 0.0f;
-			if (dy < 0.0f) dy = 0.0f;
-			if (dz < 0.0f) dz = 0.0f;
-			if (dx*dx + dy*dy + dz*dz <= r2) return i;
-		}
-	}
-	return -1;
-}
-
 extern float MenuItemTitle_lineWidth;
 extern float MenuItemDefault_lineWidth;
 extern float MenuBase_menuTop;
@@ -766,7 +728,6 @@ static void LoadKeysFromIni(const string &iniPath)
 	g_fps = GetPrivateProfileIntA("Config", "FPS", 0, iniPath.c_str());
 	g_gps = GetPrivateProfileIntA("Config", "GPS", 0, iniPath.c_str());
 	g_fog_of_War = GetPrivateProfileIntA("Config", "Fog_of_War", 0, iniPath.c_str());
-	g_scanner = GetPrivateProfileIntA("Config", "Scanner", 0, iniPath.c_str());
 	g_kmh = GetPrivateProfileIntA("Config", "KMH", 0, iniPath.c_str());
 	g_clear_All_Bounties_and_Lockdown_Areas = GetPrivateProfileIntA("Config", "Clear_All_Bounties_and_Lockdown_Areas", 0, iniPath.c_str());
 	g_noForcedHolstering = GetPrivateProfileIntA("Config", "No_Forced_Holstering", 0, iniPath.c_str());
@@ -2279,6 +2240,7 @@ public:
 
 	virtual void OnDraw(float lineTop, float lineLeft, bool active);
 	virtual	void OnSelect() {}
+	virtual bool IsSelectable() { return true; }
 	virtual	std::string GetCaption() { return ""; }
 
 	float GetLineWidth()  { return m_lineWidth;  }
@@ -2352,14 +2314,14 @@ class MenuBase
 	MenuItemTitle *				m_itemTitle;
 	std::vector<MenuItemBase *>	m_items;
 
-	int		m_activeLineIndex;
-	int		m_activeScreenIndex;
+	int m_activeItemIndex = 0;
+	bool m_waitForSelectRelease = false;
+	void MoveSelection(int direction);
 
 	MenuController *			m_controller;
 public:
 	MenuBase(MenuItemTitle *itemTitle)
 		: m_itemTitle(itemTitle),
-		  m_activeLineIndex(0), m_activeScreenIndex(0),
 		  m_controller(nullptr) {}
 	~MenuBase()
 	{
@@ -2368,7 +2330,7 @@ public:
 			delete item;
 	}
 	void AddItem(MenuItemBase *item) { item->SetMenu(this); m_items.push_back(item); }
-	int GetActiveItemIndex() { return m_activeScreenIndex * MenuBase_linesPerScreen + m_activeLineIndex; }
+	int GetActiveItemIndex() const { return m_activeItemIndex; }
 	void OnDraw();
 	int OnInput();
 	void SetController(MenuController *controller) { m_controller = controller; }
@@ -2452,7 +2414,12 @@ public:
 	}
 	bool HasActiveMenu()			{	return m_menuStack.size() > 0; }
 	void PushMenu(MenuBase *menu)	{	if (IsMenuRegistered(menu)) m_menuStack.push_back(menu); }
-	void PopMenu()					{   if (m_menuStack.size()) m_menuStack.pop_back(); }
+	void PopMenu()
+	{
+		if (m_menuStack.empty()) return;
+		m_menuStack.pop_back();
+		if (m_menuStack.empty()) { g_activeStableIndex = -1; g_activeTonicNpc = -1; }
+	}
 	void SetStatusText(std::string text, int ms) { m_statusText = text, m_statusTextMaxTicks = GetTickCount() + ms; }
 	bool IsMenuRegistered(MenuBase *menu)
 	{
@@ -2476,13 +2443,14 @@ public:
 	}
 };
 
-static void FadeAndSpawn(const function<void()> &spawnFunc, MenuBase *menu)
+static void FadeAndSpawn(const function<void()> &spawnFunc, const function<void()> &onReveal)
 {
 	DWORD start = GetTickCount();
 	const int fadeInMs = 1500;
 	const int holdMs = 2000;
 	const int fadeOutMs = 1500;
 	bool spawned = false;
+	bool revealed = false;
 
 	while (true)
 	{
@@ -2508,10 +2476,33 @@ static void FadeAndSpawn(const function<void()> &spawnFunc, MenuBase *menu)
 			spawnFunc();
 		}
 
-		if (menu) menu->OnDraw();
+		if (!revealed && elapsed >= (DWORD)(fadeInMs + holdMs))
+		{
+			revealed = true;
+			onReveal();
+		}
 		DrawRect(0.0f, 0.0f, 1.0f, 1.0f, 0, 0, 0, alpha);
 		WAIT(0);
 	}
+}
+
+// Shop prices and the game's cash balance are signed 32-bit cents.
+static int ShopCashBalance()
+{
+	return invoke<int>(0x0C02DABFA3B98176ull);
+}
+
+static bool ShopCanAfford(int price)
+{
+	return price == 0 || (price > 0 && ShopCashBalance() >= price);
+}
+
+static bool ShopTakePayment(int price)
+{
+	if (price == 0) return true;
+	const int before = ShopCashBalance();
+	if (price < 0 || before < price) return false;
+	return invoke<BOOL>(0x466BC8769CF26A7Aull, price) != FALSE || ShopCashBalance() == before - price;
 }
 
 class MenuItemHorseRustlerTitle : public MenuItemTitle
@@ -2536,8 +2527,10 @@ public:
 
 		char cashBuf[48];
 		{
-			int cash = CASH::_0x0C02DABFA3B98176();
-			if (cash > 999999999 || cash < 0)
+			const int cash = ShopCashBalance();
+			if (cash < 0)
+				sprintf_s(cashBuf, "--");
+			else if (cash > 999999999)
 				sprintf_s(cashBuf, "$9999999,99+");
 			else
 				sprintf_s(cashBuf, "$%d,%02d", cash / 100, cash % 100);
@@ -2549,6 +2542,65 @@ public:
 		DrawText(lineLeft + lw - strlen(cashBuf) * 0.005f - 0.015f, lineTop + lh / 4.5f, cashBuf);
 	}
 };
+
+struct ShopHorse
+{
+	Ped ped;
+	DWORD model;
+};
+
+static vector<ShopHorse> g_shopHorses;
+
+static bool ShopHorseExists(const ShopHorse &horse)
+{
+	return horse.ped && ENTITY::DOES_ENTITY_EXIST(horse.ped) &&
+		ENTITY::GET_ENTITY_MODEL(horse.ped) == horse.model;
+}
+
+// Keep a new purchase persistent until the player mounts it or leaves the area.
+static void ShopHorses_Tick()
+{
+	if (g_shopHorses.empty()) return;
+	if (DLC2::GET_IS_LOADING_SCREEN_ACTIVE())
+	{
+		g_shopHorses.clear();
+		return;
+	}
+	static DWORD last = 0;
+	const DWORD now = GetTickCount();
+	if (now - last < 250) return;
+	last = now;
+	const Ped player = PLAYER::PLAYER_PED_ID();
+	if (!player || !ENTITY::DOES_ENTITY_EXIST(player)) return;
+	const Ped mount = PED::GET_MOUNT(player);
+	const Vector3 pos = ENTITY::GET_ENTITY_COORDS(player, TRUE, TRUE);
+	for (size_t i = 0; i < g_shopHorses.size();)
+	{
+		const ShopHorse &horse = g_shopHorses[i];
+		if (ShopHorseExists(horse))
+		{
+			const Vector3 here = ENTITY::GET_ENTITY_COORDS(horse.ped, TRUE, TRUE);
+			const float dx = pos.x - here.x, dy = pos.y - here.y;
+			if (mount != horse.ped && !ENTITY::IS_ENTITY_DEAD(horse.ped) && dx * dx + dy * dy < 10000.0f)
+			{
+				++i;
+				continue;
+			}
+			Ped release = horse.ped;
+			ENTITY::SET_PED_AS_NO_LONGER_NEEDED(&release);
+		}
+		g_shopHorses.erase(g_shopHorses.begin() + i);
+	}
+}
+
+static bool ShopHorseDelivered(const ShopHorse &horse, const Vector3 &spot)
+{
+	if (!ShopHorseExists(horse) || ENTITY::IS_ENTITY_DEAD(horse.ped) ||
+		!ENTITY::IS_ENTITY_VISIBLE(horse.ped) || !PED::_0xA0BC8FAED8CFEB3C(horse.ped)) return false;
+	const Vector3 here = ENTITY::GET_ENTITY_COORDS(horse.ped, TRUE, TRUE);
+	const float dx = here.x - spot.x, dy = here.y - spot.y, dz = here.z - spot.z;
+	return dx * dx + dy * dy <= 36.0f && dz * dz <= 9.0f;
+}
 
 class MenuItemHorseSpawn : public MenuItemDefault
 {
@@ -2585,18 +2637,7 @@ class MenuItemHorseSpawn : public MenuItemDefault
 
 	virtual void OnSelect()
 	{
-		if (m_price > 0)
-		{
-			UINT64 cash = invoke<UINT64>(0x0C02DABFA3B98176);
-			if (cash < (UINT64)m_price)
-			{
-				char cashBuf[48];
-				sprintf_s(cashBuf, "$%llu,%02llu", cash / 100, cash % 100);
-				SetStatusText(cashBuf);
-				return;
-			}
-			invoke<Void>(0x466BC8769CF26A7A, m_price);
-		}
+		if (!ShopCanAfford(m_price)) return;
 
 		Ped playerPed = PLAYER::PLAYER_PED_ID();
 		if (!ENTITY::DOES_ENTITY_EXIST(playerPed))
@@ -2618,7 +2659,12 @@ class MenuItemHorseSpawn : public MenuItemDefault
 		{
 			WaitAndDraw(0);
 			tries++;
-			if (tries > 500) { SetStatusText("Model load timeout"); return; }
+			if (tries > 500)
+			{
+				STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED(model);
+				SetStatusText("Model load timeout");
+				return;
+			}
 		}
 
 		Vector3 coords;
@@ -2628,41 +2674,67 @@ class MenuItemHorseSpawn : public MenuItemDefault
 			coords = ENTITY::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(
 				playerPed, 0.0, 3.0, -0.3);
 
-		if (auto ctrl = GetMenu()->GetController())
+		if (!ShopCanAfford(m_price))
 		{
-			ctrl->PopMenu();
-			g_activeStableIndex = -1;
+			STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED(model);
+			return;
 		}
+		STREAMING::REQUEST_COLLISION_AT_COORD(coords.x, coords.y, coords.z);
+		if (auto ctrl = GetMenu()->GetController()) ctrl->PopMenu();
 
-		FadeAndSpawn([this, model, coords]()
+		ShopHorse delivery = {0, model};
+		bool paymentAttempted = false, paid = false;
+		FadeAndSpawn([this, model, &coords, &delivery]()
 		{
+			if (!ShopCanAfford(m_price)) return;
 			if (m_hasSpawnPos)
 				ClearHorsesNearPoint(coords.x, coords.y, 2.0f);
-
-			float spawnZ = coords.z;
 			float groundZ = 0.0f;
 			if (GAMEPLAY::GET_GROUND_Z_FOR_3D_COORD(coords.x, coords.y, coords.z + 1.0f, &groundZ, TRUE))
-				spawnZ = groundZ;
+				coords.z = groundZ;
 
-			Ped horse = PED::CREATE_PED(model, coords.x, coords.y, spawnZ,
-				static_cast<float>(rand() % 360), 0, 0, 0, 0);
-
-			if (horse != 0)
+			Ped horse = PED::CREATE_PED(model, coords.x, coords.y, coords.z,
+				static_cast<float>(rand() % 360), FALSE, TRUE, FALSE, FALSE);
+			delivery.ped = horse;
+			if (horse && ENTITY::DOES_ENTITY_EXIST(horse))
 			{
+				ENTITY::SET_ENTITY_AS_MISSION_ENTITY(horse, TRUE, FALSE);
 				PED::SET_PED_VISIBLE(horse, TRUE);
+				ENTITY::SET_ENTITY_VISIBLE(horse, TRUE);
+				ENTITY::_0x9587913B9E772D29(horse, TRUE);
 				int genderToApply = m_gender;
 				if (genderToApply == -2)
 					genderToApply = (int)(GetTickCount64() & 1);
 				if (genderToApply >= 0)
 				{
 					invoke<Void>(0x5653AB26C82938CF, horse, 0xA28B, (float)(genderToApply == 1 ? 0.0 : 1.0));
-					invoke<Void>(0xCC8CA3E88256E58F, horse, false, true, true, false, false);
 				}
+				invoke<Void>(0xCC8CA3E88256E58F, horse, false, true, true, false, false);
 				ApplyPerfectHorseStats(horse);
-				ENTITY::SET_PED_AS_NO_LONGER_NEEDED(&horse);
+				AI::TASK_STAND_STILL(horse, 60000);
 			}
-			STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED(model);
-		}, nullptr);
+		}, [&]()
+		{
+			// Start the HUD balance animation as the screen returns.
+			if (!ShopHorseDelivered(delivery, coords)) return;
+			paymentAttempted = true;
+			paid = ShopTakePayment(m_price);
+		});
+		STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED(model);
+
+		// Keep the original deadline for slow spawns and recheck early deliveries.
+		const bool delivered = ShopHorseDelivered(delivery, coords);
+		if (delivered && !paymentAttempted)
+			paid = ShopTakePayment(m_price);
+		if (delivered && paid)
+		{
+			g_shopHorses.push_back(delivery);
+			return;
+		}
+		if (paid && m_price > 0)
+			invoke<BOOL>(0xBC3422DC91667621ull, m_price, Joaat("ADD_REASON_DEFAULT"));
+		if (ShopHorseExists(delivery) && PED::GET_MOUNT(playerPed) != delivery.ped)
+			PED::DELETE_PED(&delivery.ped);
 	}
 
 public:
@@ -2678,30 +2750,96 @@ public:
 static bool g_menuWidthCalculated = false;
 static void CalculateMenuWidth();
 
+enum class TonicState { Available, NoMoney, NoSpace, Unavailable };
+
+static int TonicCount(DWORD item)
+{
+	return invoke<int>(0xE787F05DFC977BDEull, kSatchelStoryInventory, item, FALSE);
+}
+
+static TonicState CheckTonic(DWORD item, int price, int &owned)
+{
+	if (!ShopCanAfford(price)) return TonicState::NoMoney;
+	const Ped player = PLAYER::PLAYER_PED_ID();
+	if (!item || !player || !ENTITY::DOES_ENTITY_EXIST(player) ||
+		ITEMS::_0x13D234A2A3F66E63(player) != kSatchelStoryInventory ||
+		ITEMS::_0x7C7E4AB748EA3B07()) return TonicState::Unavailable;
+
+	static const uint32_t slot = Joaat("SLOTID_SATCHEL");
+	const int capacity = Satchel_ReadCapacity(item, slot);
+	owned = TonicCount(item);
+	if (capacity <= 0 || owned < 0) return TonicState::Unavailable;
+	return owned < capacity ? TonicState::Available : TonicState::NoSpace;
+}
+
+// Check the actual stack in the character's satchel. An inventory-wide
+// count alone does not tell us where the item went.
+static bool ShopGiveTonic(DWORD item, int owned, int price)
+{
+	SatchelTrimInventory inventory;
+	Satchel_ReadTrimInventory(inventory);
+	if (!inventory.ready) return false;
+	static const uint32_t slot = Joaat("SLOTID_SATCHEL");
+	alignas(8) Any guid[8] = {};
+	auto readStack = [&]() -> int
+	{
+		if (!ITEMS::_0x886DFD3E185C8A89(kSatchelStoryInventory, inventory.characterGuid, item, slot, guid) ||
+			!ITEMS::_0xB881CA836CC4B6D4(guid)) return 0;
+		return invoke<int>(0xC97E0D2302382211ull, kSatchelStoryInventory, guid, FALSE);
+	};
+	if (readStack() != owned) return false;
+	if (!ITEMS::_0xCB5D11F9508A928D(kSatchelStoryInventory, guid, inventory.characterGuid,
+			item, slot, 1, Joaat("ADD_REASON_PURCHASED"))) return false;
+	if (readStack() != owned + 1) return false;
+
+	if (ITEMS::_0xF9933164965533B7(kSatchelStoryInventory, guid))
+		ITEMS::_0xD740F11FBC8AEF43(kSatchelStoryInventory, guid, FALSE);
+	if (!ITEMS::_0xF9933164965533B7(kSatchelStoryInventory, guid) &&
+		TonicCount(item) == owned + 1 && ShopTakePayment(price)) return true;
+	ITEMS::_0x3E4E811480B3AE79(kSatchelStoryInventory, guid, 1, Joaat("REMOVE_REASON_DEFAULT"));
+	return false;
+}
+
 class MenuItemTonic : public MenuItemDefault
 {
-	string m_name;
 	DWORD m_itemHash;
 	int m_price;
 	string m_displayName;
 	string m_priceDisplay;
-	bool m_enabled;
+	TonicState m_state = TonicState::Unavailable;
+	DWORD m_lastCheck = 0;
+	bool m_checked = false;
 
 public:
-	MenuItemTonic(string caption, string name, DWORD itemHash, int price,
-		string displayName, string priceDisplay, bool enabled)
-		: MenuItemDefault(caption),
-			m_name(name), m_itemHash(itemHash), m_price(price),
-			m_displayName(displayName), m_priceDisplay(priceDisplay), m_enabled(enabled) {}
+	explicit MenuItemTonic(const TonicEntry &item)
+		: MenuItemDefault(""), m_itemHash(item.itemHash), m_price(item.price),
+		  m_displayName(item.displayName), m_priceDisplay(item.priceDisplay) {}
 
-	virtual void OnDraw(float lineTop, float lineLeft, bool active)
+	bool IsSelectable() override
 	{
+		const DWORD now = GetTickCount();
+		if (!m_checked || now - m_lastCheck >= 150)
+		{
+			int owned = 0;
+			m_state = CheckTonic(m_itemHash, m_price, owned);
+			m_lastCheck = now;
+			m_checked = true;
+		}
+		return m_state == TonicState::Available;
+	}
+
+	void OnDraw(float lineTop, float lineLeft, bool active) override
+	{
+		const bool available = IsSelectable();
+		active = active && available;
 		ColorRgba rectColor = active ? GetColorRectActive() : GetColorRect();
 		float lw = GetLineWidth();
 		float lh = GetLineHeight();
 		DrawRect(lineLeft, lineTop, lw, lh, rectColor.r, rectColor.g, rectColor.b, rectColor.a);
 
 		ColorRgba textColor = active ? GetColorTextActive() : GetColorText();
+		if (!available)
+			textColor = m_state == TonicState::NoMoney ? ColorRgba{235, 115, 110, 230} : ColorRgba{139, 139, 139, 205};
 		float textY = lineTop + lh / 4.5f;
 
 		UI::SET_TEXT_SCALE(0.0, 0.28f);
@@ -2717,41 +2855,16 @@ public:
 		DrawText(lineLeft + lw - 0.025f, textY, const_cast<char *>(m_priceDisplay.c_str()));
 	}
 
-	virtual void OnSelect()
+	void OnSelect() override
 	{
-		if (!m_enabled)
-		{
-			SetStatusText("Disabled");
-			return;
-		}
+		// Never authorize a purchase from the display cache.
+		m_checked = false;
+		int owned = 0;
+		m_state = CheckTonic(m_itemHash, m_price, owned);
+		if (m_state != TonicState::Available) return;
 
-		if (m_price > 0)
-		{
-			UINT64 cash = invoke<UINT64>(0x0C02DABFA3B98176);
-			if (cash < (UINT64)m_price)
-			{
-				char cashBuf[48];
-				sprintf_s(cashBuf, "$%llu,%02llu", cash / 100, cash % 100);
-				SetStatusText(cashBuf);
-				return;
-			}
-			invoke<Void>(0x466BC8769CF26A7A, m_price);
-		}
-
-		Ped playerPed = PLAYER::PLAYER_PED_ID();
-		if (ENTITY::DOES_ENTITY_EXIST(playerPed))
-		{
-			int invId = (int)ITEMS::_0x13D234A2A3F66E63(playerPed);
-			Any guid1[13] = { 0 };
-			Any guid2[13] = { 0 };
-			ITEMS::_0xCB5D11F9508A928D(invId, guid1, guid2, m_itemHash, GAMEPLAY::GET_HASH_KEY("SLOTID_NONE"), 1, GAMEPLAY::GET_HASH_KEY("ADD_REASON_DEFAULT"));
-		}
-
-		if (auto ctrl = GetMenu()->GetController())
-		{
-			ctrl->PopMenu();
-			g_activeTonicNpc = -1;
-		}
+		if (!ShopGiveTonic(m_itemHash, owned, m_price)) return;
+		if (auto ctrl = GetMenu()->GetController()) ctrl->PopMenu();
 	}
 };
 
@@ -2783,8 +2896,7 @@ static MenuBase *CreateTonicMenu(MenuController *controller)
 	{
 		auto &t = g_tonics[i];
 		if (!t.enabled) continue;
-		menu->AddItem(new MenuItemTonic("", t.name, t.itemHash, t.price,
-			t.displayName, t.priceDisplay, t.enabled));
+		menu->AddItem(new MenuItemTonic(t));
 	}
 
 	return menu;
@@ -3729,168 +3841,6 @@ void main()
 			}
 		}
 
-		if (g_scanner != 0 && (PLAYER::IS_PLAYER_TARGETTING_ANYTHING(PLAYER::PLAYER_ID()) || PLAYER::IS_PLAYER_FREE_AIMING(PLAYER::PLAYER_ID())))
-		{
-			Ped playerPed = PLAYER::PLAYER_PED_ID();
-			if (ENTITY::DOES_ENTITY_EXIST(playerPed))
-			{
-				Ped hitPed = 0;
-				Hash pedHash = 0;
-				Vector3 pedPos = {0,0,0};
-				float pedHeading = 0.0f;
-
-				Hash aimHash = 0;
-				Vector3 aimPos = {0,0,0};
-				float aimHeading = 0.0f;
-
-				Vector3 camPos = CAM::GET_GAMEPLAY_CAM_COORD();
-				Vector3 camRot = CAM::GET_GAMEPLAY_CAM_ROT(2);
-				float rz = camRot.z * 0.017453292f;
-				float rx = camRot.x * 0.017453292f;
-				float fwdX = -sinf(rz) * cosf(rx);
-				float fwdY = cosf(rz) * cosf(rx);
-				float fwdZ = sinf(rx);
-				float rayDist = 50.0f;
-				Vector3 endPos = { camPos.x + fwdX * rayDist, camPos.y + fwdY * rayDist, camPos.z + fwdZ * rayDist };
-				int rayHandle = SHAPETEST::_START_SHAPE_TEST_RAY(camPos.x, camPos.y, camPos.z, endPos.x, endPos.y, endPos.z, 4294967295, playerPed, 0);
-				BOOL rayHit = FALSE;
-				Vector3 hitCoords, hitNormal;
-				Entity hitEntity;
-				SHAPETEST::GET_SHAPE_TEST_RESULT(rayHandle, &rayHit, &hitCoords, &hitNormal, &hitEntity);
-				if (rayHit && hitEntity != 0 && ENTITY::DOES_ENTITY_EXIST(hitEntity))
-				{
-					Vector3 ePos = ENTITY::GET_ENTITY_COORDS(hitEntity, TRUE, TRUE);
-					Hash mh = ENTITY::GET_ENTITY_MODEL(hitEntity);
-					float hdg = ENTITY::GET_ENTITY_HEADING(hitEntity);
-					if (ENTITY::IS_ENTITY_A_PED(hitEntity))
-					{
-						hitPed = hitEntity;
-						pedHash = mh;
-						pedPos = ePos;
-						pedHeading = hdg;
-					}
-					else
-					{
-						aimHash = mh;
-						aimPos = ePos;
-						aimHeading = hdg;
-					}
-				}
-
-				if (aimHash == 0 && g_bankModelHash != 0)
-				{
-					Vector3 pPos = ENTITY::GET_ENTITY_COORDS(playerPed, TRUE, TRUE);
-					Vector3 foundPos;
-					if (FindModelNearby(g_bankModelHash, 5.0f, pPos, foundPos))
-					{
-						int buf[32 + 1];
-						buf[0] = 32;
-						int count = PED::GET_PED_NEARBY_PEDS(playerPed, buf, -1, -1);
-						for (int i = 0; i < count && i < 32; i++)
-						{
-							Ped p = (Ped)buf[i + 1];
-							if (ENTITY::DOES_ENTITY_EXIST(p) && ENTITY::GET_ENTITY_MODEL(p) == g_bankModelHash)
-							{
-								aimHash = ENTITY::GET_ENTITY_MODEL(p);
-								aimPos = ENTITY::GET_ENTITY_COORDS(p, TRUE, TRUE);
-								aimHeading = ENTITY::GET_ENTITY_HEADING(p);
-								break;
-							}
-						}
-					}
-				}
-
-				char pedLine[128];
-				sprintf_s(pedLine, "0x%08X=X:%.0f;Y:%.0f;Z:%.0f;W:%.0f", pedHash, pedPos.x, pedPos.y, pedPos.z, pedHeading);
-				UI::SET_TEXT_SCALE(0.0, 0.35f);
-				UI::SET_TEXT_COLOR_RGBA(255, 1, 1, 128);
-				UI::SET_TEXT_DROPSHADOW(0, 0, 0, 0, 0);
-				UI::SET_TEXT_CENTRE(1);
-				DrawText(0.5f, 0.30f, pedLine);
-
-				int lineY = 33;
-
-				if (hitPed != 0)
-				{
-					int numComponents = PED::_0x90403E8107B60E81(hitPed);
-					if (numComponents > 0 && numComponents < 100)
-					{
-						DWORD compHashes[64];
-						int compCount = 0;
-						for (int idx = 0; idx < numComponents && compCount < 64; idx++)
-						{
-							DWORD out1 = 0, out2 = 0;
-							Any shopItemHash = PED::_0x77BA37622E22023B(hitPed, idx, FALSE, &out1, &out2);
-							if (shopItemHash != 0)
-								compHashes[compCount++] = (DWORD)shopItemHash;
-						}
-					}
-				}
-
-				if (aimHash != 0)
-				{
-					Hash containerHash = 0;
-					Vector3 containerPos = {0,0,0};
-					float containerHeading = 0.0f;
-
-					int nearArr[256];
-					int nearCount = worldGetAllObjects(nearArr, 256);
-					for (int i = 0; i < nearCount && i < 256; i++)
-					{
-						Object o = nearArr[i];
-						if (!ENTITY::DOES_ENTITY_EXIST(o)) continue;
-						Hash mh = ENTITY::GET_ENTITY_MODEL(o);
-						if (mh == aimHash) continue;
-						Vector3 ePos = ENTITY::GET_ENTITY_COORDS(o, TRUE, TRUE);
-						float dx = ePos.x - aimPos.x;
-						float dy = ePos.y - aimPos.y;
-						float dz = ePos.z - aimPos.z;
-						if (dx * dx + dy * dy + dz * dz > 1.0f * 1.0f) continue;
-						if (containerHash == 0)
-						{
-							containerHash = mh;
-							containerPos = ePos;
-							containerHeading = ENTITY::GET_ENTITY_HEADING(o);
-						}
-					}
-
-					if (containerHash != 0)
-					{
-						char cLine[128];
-						sprintf_s(cLine, "0x%08X=X:%.0f;Y:%.0f;Z:%.0f;W:%.0f", containerHash, containerPos.x, containerPos.y, containerPos.z, containerHeading);
-						UI::SET_TEXT_SCALE(0.0, 0.35f);
-						UI::SET_TEXT_COLOR_RGBA(255, 1, 1, 128);
-						UI::SET_TEXT_DROPSHADOW(0, 0, 0, 0, 0);
-						UI::SET_TEXT_CENTRE(1);
-						DrawText(0.5f, lineY * 0.01f, cLine);
-						lineY += 3;
-					}
-
-					Vector3 searchPos = containerHash != 0 ? containerPos : aimPos;
-					for (int i = 0; i < nearCount && i < 256; i++)
-					{
-						Object o = nearArr[i];
-						if (!ENTITY::DOES_ENTITY_EXIST(o)) continue;
-						Hash mh = ENTITY::GET_ENTITY_MODEL(o);
-						if (mh == containerHash) continue;
-						Vector3 ePos = ENTITY::GET_ENTITY_COORDS(o, TRUE, TRUE);
-						float dx = ePos.x - searchPos.x;
-						float dy = ePos.y - searchPos.y;
-						float dz = ePos.z - searchPos.z;
-						if (dx * dx + dy * dy + dz * dz > 1.0f * 1.0f) continue;
-						char iLine[128];
-						sprintf_s(iLine, "0x%08X=X:%.0f;Y:%.0f;Z:%.0f;W:%.0f", mh, ePos.x, ePos.y, ePos.z, ENTITY::GET_ENTITY_HEADING(o));
-						UI::SET_TEXT_SCALE(0.0, 0.35f);
-						UI::SET_TEXT_COLOR_RGBA(255, 1, 1, 128);
-						UI::SET_TEXT_DROPSHADOW(0, 0, 0, 0, 0);
-						UI::SET_TEXT_CENTRE(1);
-						DrawText(0.5f, lineY * 0.01f, iLine);
-						lineY += 3;
-					}
-				}
-			}
-		}
-
 		if (g_gps != 0)
 		{
 			Ped playerPed = PLAYER::PLAYER_PED_ID();
@@ -3966,12 +3916,10 @@ void main()
 			}
 		}
 
+		ShopHorses_Tick();
 		menuController->Update();
 
-		{
-			int _si = GetStableAtPlayerPos();
-			OnlineHorses_Tick(_si >= 0);
-		}
+		OnlineHorses_Tick();
 
 		BlanketRemover_Tick();
 		StoryHorseRename_Tick();
@@ -4440,7 +4388,7 @@ static void StableNpcCalm_Tick()
 	static DWORD s_lastScan = 0;
 
 	Ped player = PLAYER::PLAYER_PED_ID();
-	if (!ENTITY::DOES_ENTITY_EXIST(player) || g_stables.empty())
+	if (!player || g_stables.empty() || DLC2::GET_IS_LOADING_SCREEN_ACTIVE() || !ENTITY::DOES_ENTITY_EXIST(player))
 	{
 		s_npcs.clear();
 		return;
@@ -4452,7 +4400,7 @@ static void StableNpcCalm_Tick()
 		s_lastScan = now;
 		s_npcs.clear();
 
-		int buf[32 + 1];
+		int buf[32 + 1] = {};
 		buf[0] = 32;
 		int count = PED::GET_PED_NEARBY_PEDS(player, buf, -1, -1);
 		for (int i = 0; i < count && i < 32; i++)
@@ -4532,7 +4480,7 @@ static void UpdateLawBlips(Ped playerPed, const Vector3 &playerPos)
 		g_lawBlips.erase(g_lawBlips.begin() + i);
 	}
 
-	int nearArr[64 + 1]; nearArr[0] = 64;
+	int nearArr[64 + 1] = {}; nearArr[0] = 64;
 	int nearCount = PED::GET_PED_NEARBY_PEDS(playerPed, nearArr, -1, -1);
 	for (int i = 0; i < nearCount && i < 64; i++)
 	{
@@ -7137,22 +7085,22 @@ static void ApplyCoatTags(Ped ped, const CoatTag *tags, int n,
     invoke<Void>(0xCC8CA3E88256E58F, ped, false, true, true, false, false);
 }
 
-static bool CouldBeOwnedSlot(Ped ped, const SlotInfo *snap)
+static bool CouldBeOwnedSlot(uint32_t model, const SlotInfo *snap)
 {
-	uint32_t m = (uint32_t)ENTITY::GET_ENTITY_MODEL(ped);
 	for (int s = 0; s < kSlots; s++)
 	{
 		if (!snap[s].ok || snap[s].state == 0) continue;
-		if (snap[s].model == m) return true;
+		if (snap[s].model == model) return true;
 		int d = DonorOfPair(snap[s].breed, snap[s].model);
-		if (d >= 0 && g_map[d].valid && g_map[d].realModel == m) return true;
+		if (d >= 0 && g_map[d].valid && g_map[d].realModel == model) return true;
 	}
 	return false;
 }
 static int CollectHorseCandidates(Ped candidates[64])
 {
+	constexpr int maxCandidates = 64;
 	static DWORD lastCollect = 0;
-	static Ped cachedCandidates[64];
+	static Ped cachedCandidates[maxCandidates];
 	static int cachedCount = 0;
 	DWORD collectNow = GetTickCount();
 	if (collectNow == lastCollect)
@@ -7192,7 +7140,7 @@ static int CollectHorseCandidates(Ped candidates[64])
 
 	Ped nearbyList[64]; int nearbyCount = 0;
 	{
-		int buf[64 + 1]; buf[0] = 64;
+		int buf[64 + 1] = {}; buf[0] = 64;
 		int count = PED::GET_PED_NEARBY_PEDS(playerPed, buf, -1, -1);
 		if (count > 64) count = 64;
 		for (int i = 0; i < count && nearbyCount < 64; i++)
@@ -7209,7 +7157,7 @@ static int CollectHorseCandidates(Ped candidates[64])
 	{
 		for (int j = 0; j < candidateCount; j++)
 			if (candidates[j] == p) return false;
-		if (candidateCount >= 64) return false;
+		if (candidateCount >= maxCandidates) return false;
 		candidates[candidateCount++] = p;
 		return true;
 	};
@@ -7221,26 +7169,24 @@ static int CollectHorseCandidates(Ped candidates[64])
 	}
 	auto isRelevantModel = [&](Ped p) -> bool
 	{
-		uint32_t m = (uint32_t)ENTITY::GET_ENTITY_MODEL(p);
+		const uint32_t model = (uint32_t)ENTITY::GET_ENTITY_MODEL(p);
 		for (size_t e = 0; e < g_apocalypseHorses.size(); e++)
-			if (g_apocalypseHorses[e].MatchesModel(m)) return true;
-		for (int s = 0; s < kSlots; s++)
-			if (snap[s].ok && snap[s].state != 0 && snap[s].model == m) return true;
-		return CouldBeOwnedSlot(p, snap);
+			if (g_apocalypseHorses[e].MatchesModel(model)) return true;
+		return CouldBeOwnedSlot(model, snap);
 	};
 
-	for (int i = 0; i < nearbyCount; i++)
+	for (int i = 0; i < nearbyCount && candidateCount < maxCandidates; i++)
 	{
 		if (isRelevantModel(nearbyList[i])) addOne(nearbyList[i]);
 	}
-	for (int i = 0; i < nw; i++)
+	for (int i = 0; i < nw && candidateCount < maxCandidates; i++)
 	{
 		Ped p = (Ped)world[i];
 		if (p == 0 || !ENTITY::DOES_ENTITY_EXIST(p) || ENTITY::IS_ENTITY_DEAD(p)) continue;
 		if (isRelevantModel(p)) addOne(p);
 	}
-	for (int i = 0; i < nearbyCount; i++) addOne(nearbyList[i]);
-	for (int i = 0; i < nw; i++)
+	for (int i = 0; i < nearbyCount && candidateCount < maxCandidates; i++) addOne(nearbyList[i]);
+	for (int i = 0; i < nw && candidateCount < maxCandidates; i++)
 	{
 		Ped p = (Ped)world[i];
 		if (p == 0 || !ENTITY::DOES_ENTITY_EXIST(p) || ENTITY::IS_ENTITY_DEAD(p)) continue;
@@ -8036,7 +7982,7 @@ static bool BlanketRemover_CleanHorse(Ped horse)
 
 static void BlanketRemover_Tick()
 {
-	if (g_blanketRemover == 0)
+	if (g_blanketRemover == 0 || DLC2::GET_IS_LOADING_SCREEN_ACTIVE())
 	{
 		if (!g_blanketWatch.empty()) g_blanketWatch.clear();
 		return;
@@ -8057,7 +8003,7 @@ static void BlanketRemover_Tick()
 	addFast(g_saddleHorse);
 	for (size_t i = 0; i < g_ownedHorsePeds.size(); i++) addFast(g_ownedHorsePeds[i]);
 	for (size_t i = 0; i < g_blanketWatch.size(); i++) addFast(g_blanketWatch[i].ped);
-	int nearFast[64 + 1]; nearFast[0] = 64;
+	int nearFast[64 + 1] = {}; nearFast[0] = 64;
 	int nearFastCount = PED::GET_PED_NEARBY_PEDS(playerPed, nearFast, -1, -1);
 	for (int i = 0; i < nearFastCount && i < 64; i++) addFast((Ped)nearFast[i + 1]);
 
@@ -8065,9 +8011,9 @@ static void BlanketRemover_Tick()
 		BlanketRemover_CleanHorse(fast[i]);
 
 	static DWORD lastScan = 0;
-	DWORD now = GetTickCount();
-	bool inShop = StableShopUiActive();
-	if (now - lastScan < (inShop ? 150u : 300u)) return;
+	const DWORD now = GetTickCount();
+	const DWORD elapsed = now - lastScan;
+	if (elapsed < 150u || (elapsed < 300u && !StableShopUiActive())) return;
 	lastScan = now;
 
 	vector<Ped> candidates;
@@ -8083,7 +8029,7 @@ static void BlanketRemover_Tick()
 		candidates.push_back(p);
 	};
 
-	int nearBuf[64 + 1]; nearBuf[0] = 64;
+	int nearBuf[64 + 1] = {}; nearBuf[0] = 64;
 	int nearCount = PED::GET_PED_NEARBY_PEDS(playerPed, nearBuf, -1, -1);
 	for (int i = 0; i < nearCount && i < 64; i++) addCandidate((Ped)nearBuf[i + 1]);
 
@@ -8134,7 +8080,7 @@ static bool StableShopUiActive()
 		if (DbValid(invoke<Any>(0x0C827D175F1292F2ull, paths[i]))) return true;
 	return false;
 }
-void OnlineHorses_Tick(bool)
+void OnlineHorses_Tick()
 {
 	static DWORD lastPoll = 0;
 	static DWORD lastAttempt = 0;
@@ -8275,92 +8221,69 @@ void MenuItemBase::OnDraw(float lineTop, float lineLeft, bool active)
 	DrawRect(lineLeft, lineTop, m_lineWidth, m_lineHeight, color.r, color.g, color.b, color.a);
 }
 
+void MenuBase::MoveSelection(int direction)
+{
+	const int count = static_cast<int>(m_items.size());
+	int index = m_activeItemIndex;
+	for (int n = 0; n < count; ++n)
+	{
+		index = (index + direction + count) % count;
+		if (m_items[index]->IsSelectable())
+		{
+			m_activeItemIndex = index;
+			return;
+		}
+	}
+	m_activeItemIndex = -1;
+}
+
 void MenuBase::OnDraw()
 {
+	if (m_items.empty()) m_activeItemIndex = -1;
+	else if (m_activeItemIndex < 0 || !m_items[m_activeItemIndex]->IsSelectable())
+	{
+		MoveSelection(1);
+		// A held Enter must not buy a different row after an automatic change.
+		m_waitForSelectRelease = IsKeyDown(g_selectKey);
+	}
 	float lineTop = MenuBase_menuTop;
-	float lineLeft = MenuBase_menuLeft;
+	const float lineLeft = MenuBase_menuLeft;
 	m_itemTitle->OnDraw(lineTop, lineLeft, false);
 	lineTop += m_itemTitle->GetLineHeight();
-	for (int i = 0; i < MenuBase_linesPerScreen; i++)
+	const int first = m_activeItemIndex < 0 ? 0 : (m_activeItemIndex / MenuBase_linesPerScreen) * MenuBase_linesPerScreen;
+	for (int i = first; i < first + MenuBase_linesPerScreen && i < static_cast<int>(m_items.size()); ++i)
 	{
-		int itemIndex = m_activeScreenIndex * MenuBase_linesPerScreen + i;
-		if (itemIndex == m_items.size())
-			break;
-		MenuItemBase *item = m_items[itemIndex];
-		item->OnDraw(lineTop, lineLeft, m_activeLineIndex == i);
+		MenuItemBase *item = m_items[i];
+		item->OnDraw(lineTop, lineLeft, m_activeItemIndex == i);
 		lineTop += item->GetLineHeight() - item->GetLineHeight() * MenuBase_lineOverlap;
 	}
 }
 
 int MenuBase::OnInput()
 {
-	const int itemCount = static_cast<int>(m_items.size());
-
-	if (itemCount == 0)
-	{
-		auto buttons = MenuInput::GetButtonState();
-		if (buttons.b)
-		{
-			if (auto controller = GetController())
-				controller->PopMenu();
-			return 200;
-		}
-		return 0;
-	}
-
-	const int itemsLeft = itemCount % MenuBase_linesPerScreen;
-	const int screenCount = itemCount / MenuBase_linesPerScreen + (itemsLeft ? 1 : 0);
-	const int lineCountLastScreen = itemsLeft ? itemsLeft : MenuBase_linesPerScreen;
-
-	auto buttons = MenuInput::GetButtonState();
-
-	int waitTime = 0;
-
-	if (buttons.a || buttons.b || buttons.up || buttons.down)
-	{
-		MenuInput::MenuInputBeep();
-		waitTime = buttons.b ? 200 : 150;
-	}
-
-	if (buttons.a)
-	{
-		int activeItemIndex = GetActiveItemIndex();
-		m_items[activeItemIndex]->OnSelect();
-	} else
+	const auto buttons = MenuInput::GetButtonState();
+	if (!buttons.a) m_waitForSelectRelease = false;
 	if (buttons.b)
 	{
-		if (auto controller = GetController())
-			controller->PopMenu();
-	} else
-	if (buttons.up)
-	{
-		if (m_activeLineIndex-- == 0)
-		{
-			if (m_activeScreenIndex == 0)
-			{
-				m_activeScreenIndex = screenCount - 1;
-				m_activeLineIndex = lineCountLastScreen - 1;
-			} else
-			{
-				m_activeScreenIndex--;
-				m_activeLineIndex = MenuBase_linesPerScreen - 1;
-			}
-		}
-	} else
-	if (buttons.down)
-	{
-		m_activeLineIndex++;
-		if (m_activeLineIndex == ((m_activeScreenIndex == (screenCount - 1)) ? lineCountLastScreen : MenuBase_linesPerScreen))
-		{
-			if (m_activeScreenIndex == screenCount - 1)
-				m_activeScreenIndex = 0;
-			else
-				m_activeScreenIndex++;
-			m_activeLineIndex = 0;
-		}
+		MenuInput::MenuInputBeep();
+		if (auto controller = GetController()) controller->PopMenu();
+		return 200;
 	}
-
-	return waitTime;
+	if (m_activeItemIndex < 0 || m_activeItemIndex >= static_cast<int>(m_items.size())) return 0;
+	if (buttons.a)
+	{
+		if (m_waitForSelectRelease || !m_items[m_activeItemIndex]->IsSelectable()) return 0;
+		m_waitForSelectRelease = true;
+		MenuInput::MenuInputBeep();
+		m_items[m_activeItemIndex]->OnSelect();
+	}
+	else if (buttons.up || buttons.down)
+	{
+		MenuInput::MenuInputBeep();
+		MoveSelection(buttons.up ? -1 : 1);
+	}
+	else return 0;
+	return 150;
 }
 
 void MenuController::DrawStatusText()
