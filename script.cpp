@@ -28,14 +28,32 @@ static void SniperHook_SetDisguised(bool disguised);
 void SniperHook_Shutdown();
 
 void OnlineHorses_Init();
-void OnlineHorses_Tick();
+namespace MangyBackup { static void Begin(); static void Tick(); }
+static bool StableShopUiActive();
+
+class StableShopFrame
+{
+	bool checked = false;
+	bool active = false;
+public:
+	bool Active()
+	{
+		if (!checked)
+		{
+			active = StableShopUiActive();
+			checked = true;
+		}
+		return active;
+	}
+};
+
+void OnlineHorses_Tick(StableShopFrame &stable);
 void StoryHorseRename_Tick();
 static void BountyFreeRoam_Tick();
 static void NoForcedHolstering_Tick();
 static void StableNpcCalm_Tick();
-static void BlanketRemover_Tick();
+static void BlanketRemover_Tick(StableShopFrame &stable);
 static void HorseRaces_Tick();
-static bool StableShopUiActive();
 static bool IsFaceCovered(Ped ped);
 static int SafeWorldGetAllPeds(int *arr, int n);
 static bool UnlockAllOutfits();
@@ -131,6 +149,7 @@ int g_autoRename = 0;
 int g_blanketRemover = 0;
 static bool g_gunsmithUnlocker = false;
 static bool g_tailorUnlocker = false;
+static bool g_horseMangyBackup = false;
 static bool g_stableUnlocker = false;
 static bool g_horseRaces = false;
 
@@ -377,7 +396,8 @@ static bool ClearHorsesNearPoint(float x, float y, float radius)
 	return true;
 }
 
-static const ApocalypseHorseEntry *FindApocalypseHorse(Ped horse, DWORD *resolvedModel = nullptr);
+static const ApocalypseHorseEntry *FindApocalypseHorse(Ped horse, DWORD *resolvedModel = nullptr,
+	DWORD *visibleModelOut = nullptr);
 static string TrimText(const char *text);
 static string LocalizedBreedName(const string &suffix);
 static string LocalizedGenderName(const string &genderKey);
@@ -407,14 +427,14 @@ static void RestorePerfectHorseStats(Ped horse)
 
 static bool ApplyPerfectHorseStats(Ped horse)
 {
-	if (g_perfectHorses == 0 || !FindApocalypseHorse(horse))
+	DWORD model = 0;
+	if (g_perfectHorses == 0 || !FindApocalypseHorse(horse, nullptr, &model))
 	{
 		RestorePerfectHorseStats(horse);
 		return false;
 	}
 
 	const int attributes[] = { 0, 1, 5, 6 };
-	const DWORD model = ENTITY::GET_ENTITY_MODEL(horse);
 	bool hasOriginalStats = false;
 	for (size_t i = 0; i < g_perfectHorseOriginalStats.size(); i++)
 	{
@@ -447,10 +467,12 @@ static bool ApplyPerfectHorseStats(Ped horse)
 	if (health > maxBase) health = maxBase;
 	if (stamina > maxBase) stamina = maxBase;
 
-	ATTRIBUTE::_0x5DA12E025D47D4E5(horse, 0, health);
-	ATTRIBUTE::_0x5DA12E025D47D4E5(horse, 1, stamina);
-	ATTRIBUTE::_0x5DA12E025D47D4E5(horse, 5, g_perfectHorsesSpeed);
-	ATTRIBUTE::_0x5DA12E025D47D4E5(horse, 6, g_perfectHorsesAcceleration);
+	const int target[] = { health, stamina, g_perfectHorsesSpeed, g_perfectHorsesAcceleration };
+	for (int i = 0; i < 4; ++i)
+	{
+		if (!hasOriginalStats || (int)ATTRIBUTE::_0x147149F2E909323C(horse, attributes[i]) != target[i])
+			ATTRIBUTE::_0x5DA12E025D47D4E5(horse, attributes[i], target[i]);
+	}
 
 	ATTRIBUTE::_0xF6A7C08DF2E28B28(horse, 5, (float)g_perfectHorsesSpeed, FALSE);
 	ATTRIBUTE::_0xF6A7C08DF2E28B28(horse, 6, (float)g_perfectHorsesAcceleration, FALSE);
@@ -1520,7 +1542,7 @@ static void Satchel_ApplyCandidate(const SatchelCandidate &candidate, SatchelTri
 		g_satchelGlobalResolved.insert(hash);
 }
 
-static void Satchel_Tick()
+static void Satchel_Tick(StableShopFrame &stable)
 {
 	const bool configured = Satchel_HasGlobalLimits() || !g_satchelSettings.empty();
 	if (!configured && !g_satchelScan && g_satchelEdits.empty() && !g_satchelScanRequested) return;
@@ -1548,7 +1570,7 @@ static void Satchel_Tick()
 		g_satchelNextPoll = now + 100;
 		return;
 	}
-	if (!PLAYER::IS_PLAYER_PLAYING(PLAYER::PLAYER_ID()) && !StableShopUiActive())
+	if (!PLAYER::IS_PLAYER_PLAYING(PLAYER::PLAYER_ID()) && !stable.Active())
 	{
 		g_satchelNextPoll = now + 250;
 		if (!g_satchelWasPlaying || UI::IS_PAUSE_MENU_ACTIVE())
@@ -1663,6 +1685,7 @@ static void LoadConfig()
 	Satchel_LoadConfig(iniPath);
 	g_gunsmithUnlocker = GetPrivateProfileIntA("Config", "Gunsmith_Unlocker", 0, iniPath.c_str()) == 1;
 	g_tailorUnlocker = GetPrivateProfileIntA("Config", "Tailor_Unlocker", 0, iniPath.c_str()) == 1;
+	g_horseMangyBackup = GetPrivateProfileIntA("Config", "Horse_Mangy_Backup", 0, iniPath.c_str()) == 1;
 	g_stableUnlocker = GetPrivateProfileIntA("Config", "Stable_Unlocker", 0, iniPath.c_str()) == 1;
 	g_horseRaces = GetPrivateProfileIntA("Config", "Random_Encounters|Horse_Races", 0, iniPath.c_str()) == 1;
 
@@ -2486,7 +2509,6 @@ static void FadeAndSpawn(const function<void()> &spawnFunc, const function<void(
 	}
 }
 
-// Shop prices and the game's cash balance are signed 32-bit cents.
 static int ShopCashBalance()
 {
 	return invoke<int>(0x0C02DABFA3B98176ull);
@@ -2557,7 +2579,6 @@ static bool ShopHorseExists(const ShopHorse &horse)
 		ENTITY::GET_ENTITY_MODEL(horse.ped) == horse.model;
 }
 
-// Keep a new purchase persistent until the player mounts it or leaves the area.
 static void ShopHorses_Tick()
 {
 	if (g_shopHorses.empty()) return;
@@ -2715,14 +2736,12 @@ class MenuItemHorseSpawn : public MenuItemDefault
 			}
 		}, [&]()
 		{
-			// Start the HUD balance animation as the screen returns.
 			if (!ShopHorseDelivered(delivery, coords)) return;
 			paymentAttempted = true;
 			paid = ShopTakePayment(m_price);
 		});
 		STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED(model);
 
-		// Keep the original deadline for slow spawns and recheck early deliveries.
 		const bool delivered = ShopHorseDelivered(delivery, coords);
 		if (delivered && !paymentAttempted)
 			paid = ShopTakePayment(m_price);
@@ -2772,8 +2791,6 @@ static TonicState CheckTonic(DWORD item, int price, int &owned)
 	return owned < capacity ? TonicState::Available : TonicState::NoSpace;
 }
 
-// Check the actual stack in the character's satchel. An inventory-wide
-// count alone does not tell us where the item went.
 static bool ShopGiveTonic(DWORD item, int owned, int price)
 {
 	SatchelTrimInventory inventory;
@@ -2857,7 +2874,6 @@ public:
 
 	void OnSelect() override
 	{
-		// Never authorize a purchase from the display cache.
 		m_checked = false;
 		int owned = 0;
 		m_state = CheckTonic(m_itemHash, m_price, owned);
@@ -3062,9 +3078,144 @@ struct CheatProximity
 	}
 };
 
+enum class PhraseKeyboard { Bank, Outfits };
+enum class PhraseAction { Editing, Submit, Cancel };
+
+static void ClearPhraseText()
+{
+	g_kbBuffer[0] = '\0';
+	g_kbLen = 0;
+}
+
+static bool TryOpenPhraseKeyboard(bool &toggleHeld, DWORD &stateTick)
+{
+	const bool down = (GetAsyncKeyState(g_menuToggle) & 0x8000) != 0;
+	const bool pressed = down && !toggleHeld;
+	toggleHeld = down;
+	if (!pressed) return false;
+
+	ClearPhraseText();
+	memset(g_keyWasDown, 0, sizeof(g_keyWasDown));
+	stateTick = GetTickCount();
+	g_kbOpenTick = GetTickCount();
+	return true;
+}
+
+static void ClosePhraseKeyboard(bool &toggleHeld)
+{
+	ClearPhraseText();
+	toggleHeld = false;
+}
+
+static int FindTypedPhrase(const vector<string> &phrases)
+{
+	if (g_kbLen == 0) return -1;
+	string typed = g_kbBuffer;
+	for (auto &c : typed) c = (char)tolower((unsigned char)c);
+	for (size_t i = 0; i < phrases.size(); ++i)
+	{
+		string target = phrases[i];
+		for (auto &c : target) c = (char)tolower((unsigned char)c);
+		if (typed == target) return (int)i;
+	}
+	return -1;
+}
+
+static void PastePhraseText()
+{
+	if (!OpenClipboard(NULL)) return;
+	HANDLE data = GetClipboardData(CF_TEXT);
+	if (data)
+	{
+		const char *text = (const char *)GlobalLock(data);
+		if (text)
+		{
+			const size_t room = sizeof(g_kbBuffer) - 1 - g_kbLen;
+			const size_t count = strnlen(text, room);
+			memcpy(g_kbBuffer + g_kbLen, text, count);
+			g_kbLen += (int)count;
+			g_kbBuffer[g_kbLen] = '\0';
+			GlobalUnlock(data);
+		}
+	}
+	CloseClipboard();
+}
+
+static PhraseAction ReadPhraseKeyboard(PhraseKeyboard keyboard)
+{
+	if (GetTickCount() - g_kbOpenTick < 300) return PhraseAction::Editing;
+
+	auto isDown = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
+	auto pressed = [&](int vk)
+	{
+		const bool down = isDown(vk);
+		const bool first = down && !g_keyWasDown[vk];
+		g_keyWasDown[vk] = down;
+		return first;
+	};
+
+	const bool shift = isDown(VK_LSHIFT) || isDown(VK_RSHIFT);
+	const bool ctrl = isDown(VK_LCONTROL) || isDown(VK_RCONTROL);
+	const bool enter = isDown(VK_RETURN);
+	const bool separator = isDown(VK_SEPARATOR);
+	const bool submit = (enter || separator) && !g_keyWasDown[VK_RETURN] && !g_keyWasDown[VK_SEPARATOR];
+	g_keyWasDown[VK_RETURN] = enter;
+	g_keyWasDown[VK_SEPARATOR] = separator;
+	if (submit) return PhraseAction::Submit;
+	if (pressed(VK_ESCAPE)) return PhraseAction::Cancel;
+
+	bool &pasteWasDown = keyboard == PhraseKeyboard::Bank ? g_pasteWasDownBK : g_pasteWasDownOutfit;
+	if (ctrl && isDown('V') && !pasteWasDown) PastePhraseText();
+	pasteWasDown = ctrl && isDown('V');
+
+	if (pressed(VK_BACK) && g_kbLen > 0)
+		g_kbBuffer[--g_kbLen] = '\0';
+
+	auto typeKey = [&](int vk, char normal, char shifted)
+	{
+		if (!pressed(vk) || ctrl || g_kbLen >= (int)sizeof(g_kbBuffer) - 1) return;
+		g_kbBuffer[g_kbLen++] = shift ? shifted : normal;
+		g_kbBuffer[g_kbLen] = '\0';
+	};
+
+	for (int vk = 'A'; vk <= 'Z'; ++vk)
+		typeKey(vk, (char)(vk - 'A' + 'a'), (char)vk);
+	static const char shiftSymbols[] = ")!@#$%^&*(";
+	for (int vk = '0'; vk <= '9'; ++vk)
+		typeKey(vk, (char)vk, shiftSymbols[vk - '0']);
+	for (int vk = VK_NUMPAD0; vk <= VK_NUMPAD9; ++vk)
+	{
+		const char digit = (char)(vk - VK_NUMPAD0 + '0');
+		typeKey(vk, digit, digit);
+	}
+	typeKey(VK_SPACE, ' ', ' ');
+
+	struct SpecialKey { int vk; char normal; char shifted; };
+	static const SpecialKey bankKeys[] = {
+		{0xBC, ',', '<'}, {0xBE, '.', '>'}, {0xBD, '-', '_'}, {0xBB, '=', '+'},
+		{0xBA, ';', ':'}, {0xBF, '/', '?'}, {0xC0, '`', '~'}, {0xDB, '[', '{'},
+		{0xDD, ']', '}'}, {0xDE, '\'', '"'}, {0xDC, '\\', '|'}
+	};
+	static const SpecialKey outfitKeys[] = {
+		{0xBF, '?', '/'}, {0xDE, '\'', '"'}, {0xBC, ',', '<'}, {0xBE, '.', '>'},
+		{0xBD, '-', '_'}, {0xBA, ';', ':'}, {0xC0, '`', '~'}, {0xDB, '[', '{'},
+		{0xDD, ']', '}'}, {0xDC, '\\', '|'}
+	};
+	if (keyboard == PhraseKeyboard::Bank)
+	{
+		for (const auto &key : bankKeys) typeKey(key.vk, key.normal, key.shifted);
+	}
+	else
+	{
+		for (const auto &key : outfitKeys) typeKey(key.vk, key.normal, key.shifted);
+	}
+	return PhraseAction::Editing;
+}
+
 void main()
 {
 	LoadConfig();
+	MangyBackup::Begin();
 
 	OnlineHorses_Init();
 
@@ -3108,6 +3259,8 @@ void main()
 			refreshHeld = refreshDown;
 		}
 
+		MangyBackup::Tick();
+
 		if (!g_bankPhrases.empty())
 		{
 			const bool nearBank = bankProximity.Check(IsPlayerNearBank);
@@ -3128,223 +3281,40 @@ void main()
 					g_bankState = GB_INACTIVE;
 					break;
 				}
-				{
-					bool f2Down = (GetAsyncKeyState(g_menuToggle) & 0x8000) != 0;
-					if (f2Down && !g_bankF2Held)
-					{
-						g_kbBuffer[0] = '\0';
-						g_kbLen = 0;
-						memset(g_keyWasDown, 0, sizeof(g_keyWasDown));
-						g_bankState = GB_KEYBOARD;
-						g_bankStateTick = GetTickCount();
-						g_kbOpenTick = GetTickCount();
-					}
-					g_bankF2Held = f2Down;
-				}
+				if (TryOpenPhraseKeyboard(g_bankF2Held, g_bankStateTick))
+					g_bankState = GB_KEYBOARD;
 				break;
 
-		case GB_KEYBOARD:
+			case GB_KEYBOARD:
 			{
 				if (g_outfitState == OUTFITS_KEYBOARD) break;
-				if (GetTickCount() - g_kbOpenTick < 300) break;
+				const PhraseAction action = ReadPhraseKeyboard(PhraseKeyboard::Bank);
+				if (action == PhraseAction::Editing) break;
 
-				bool shift = (GetAsyncKeyState(VK_LSHIFT) & 0x8000) || (GetAsyncKeyState(VK_RSHIFT) & 0x8000);
-				bool ctrl  = (GetAsyncKeyState(VK_LCONTROL) & 0x8000) || (GetAsyncKeyState(VK_RCONTROL) & 0x8000);
-
-				bool enterDown = (GetAsyncKeyState(VK_RETURN) & 0x8000) != 0;
-				bool numpadEnterDown = (GetAsyncKeyState(0x6C) & 0x8000) != 0;
-				bool anyEnter = enterDown || numpadEnterDown;
-				if (anyEnter && !g_keyWasDown[VK_RETURN] && !g_keyWasDown[0x6C])
+				const int matchedIndex = action == PhraseAction::Submit ? FindTypedPhrase(g_bankPhrases) : -1;
+				if (matchedIndex >= 0)
 				{
-					if (g_kbLen > 0)
+					int result = GiveCashToPlayer(matchedIndex);
+					if (result == 0)
 					{
-						string typed = g_kbBuffer;
-						for (auto &c : typed) c = (char)tolower((unsigned char)c);
-
-						int matchedIndex = -1;
-						for (int pi = 0; pi < (int)g_bankPhrases.size(); pi++)
-						{
-							string target = g_bankPhrases[pi];
-							for (auto &c : target) c = (char)tolower((unsigned char)c);
-							if (typed == target)
-							{
-								matchedIndex = pi;
-								break;
-							}
-						}
-
-						if (matchedIndex >= 0)
-						{
-							int result = GiveCashToPlayer(matchedIndex);
-							if (result == 0)
-							{
-								g_bankState = GB_SUCCESS;
-								g_bankStateTick = GetTickCount();
-							}
-							else if (result == 1)
-							{
-								g_bankState = GB_ROBBERY;
-								g_bankStateTick = GetTickCount();
-							}
-							else
-							{
-								g_bankState = GB_INACTIVE;
-							}
-						}
-						else
-						{
-							g_bankState = GB_INACTIVE;
-						}
+						g_bankState = GB_SUCCESS;
+						g_bankStateTick = GetTickCount();
+					}
+					else if (result == 1)
+					{
+						g_bankState = GB_ROBBERY;
+						g_bankStateTick = GetTickCount();
 					}
 					else
 					{
 						g_bankState = GB_INACTIVE;
 					}
-					g_kbBuffer[0] = '\0';
-					g_kbLen = 0;
-					g_bankF2Held = false;
-					g_keyWasDown[VK_RETURN] = enterDown;
-					g_keyWasDown[0x6C] = numpadEnterDown;
-					break;
 				}
-				g_keyWasDown[VK_RETURN] = enterDown;
-				g_keyWasDown[0x6C] = numpadEnterDown;
-
-				bool escDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
-				if (escDown && !g_keyWasDown[VK_ESCAPE])
+				else
 				{
 					g_bankState = GB_INACTIVE;
-					g_bankF2Held = false;
-					g_kbBuffer[0] = '\0';
-					g_kbLen = 0;
-					g_keyWasDown[VK_ESCAPE] = escDown;
-					break;
 				}
-				g_keyWasDown[VK_ESCAPE] = escDown;
-
-				if (ctrl && (GetAsyncKeyState('V') & 0x8000) && !g_pasteWasDownBK)
-				{
-					if (OpenClipboard(NULL))
-					{
-						HANDLE hData = GetClipboardData(CF_TEXT);
-						if (hData)
-						{
-							char *text = (char *)GlobalLock(hData);
-							if (text)
-							{
-								int addLen = (int)strlen(text);
-								if (addLen > 127 - g_kbLen)
-									addLen = 127 - g_kbLen;
-								if (addLen > 0)
-								{
-									memcpy(g_kbBuffer + g_kbLen, text, addLen);
-									g_kbLen += addLen;
-									g_kbBuffer[g_kbLen] = '\0';
-								}
-								GlobalUnlock(hData);
-							}
-						}
-						CloseClipboard();
-					}
-				}
-				g_pasteWasDownBK = ctrl && ((GetAsyncKeyState('V') & 0x8000) != 0);
-
-				bool bsDown = (GetAsyncKeyState(VK_BACK) & 0x8000) != 0;
-				if (bsDown && !g_keyWasDown[VK_BACK])
-				{
-					if (g_kbLen > 0)
-					{
-						g_kbLen--;
-						g_kbBuffer[g_kbLen] = '\0';
-					}
-				}
-				g_keyWasDown[VK_BACK] = bsDown;
-
-				for (int vk = 65; vk <= 90; vk++)
-				{
-					bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
-					if (down && !g_keyWasDown[vk] && !ctrl)
-					{
-						char c = shift ? (char)vk : (char)(vk + 32);
-						if (g_kbLen < 127)
-						{
-							g_kbBuffer[g_kbLen++] = c;
-							g_kbBuffer[g_kbLen] = '\0';
-						}
-					}
-					g_keyWasDown[vk] = down;
-				}
-
-				for (int vk = 48; vk <= 57; vk++)
-				{
-					bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
-					if (down && !g_keyWasDown[vk] && !ctrl)
-					{
-						if (shift)
-						{
-							const char shiftSymbols[] = ")!@#$%^&*(";
-							char c = shiftSymbols[vk - 48];
-							if (g_kbLen < 127)
-							{
-								g_kbBuffer[g_kbLen++] = c;
-								g_kbBuffer[g_kbLen] = '\0';
-							}
-						}
-						else
-						{
-							if (g_kbLen < 127)
-							{
-								g_kbBuffer[g_kbLen++] = (char)vk;
-								g_kbBuffer[g_kbLen] = '\0';
-							}
-						}
-					}
-					g_keyWasDown[vk] = down;
-				}
-
-				for (int vk = 0x60; vk <= 0x69; vk++)
-				{
-					bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
-					if (down && !g_keyWasDown[vk] && !ctrl)
-					{
-						if (g_kbLen < 127)
-						{
-							g_kbBuffer[g_kbLen++] = (char)(vk - 0x60 + '0');
-							g_kbBuffer[g_kbLen] = '\0';
-						}
-					}
-					g_keyWasDown[vk] = down;
-				}
-
-				bool spaceDown = (GetAsyncKeyState(VK_SPACE) & 0x8000) != 0;
-				if (spaceDown && !g_keyWasDown[VK_SPACE] && !ctrl)
-				{
-					if (g_kbLen < 127)
-					{
-						g_kbBuffer[g_kbLen++] = ' ';
-						g_kbBuffer[g_kbLen] = '\0';
-					}
-				}
-				g_keyWasDown[VK_SPACE] = spaceDown;
-
-				struct { int vk; char normal; char shifted; } oemKeys[] = {
-					{0xBC, ',', '<'}, {0xBE, '.', '>'}, {0xBD, '-', '_'}, {0xBB, '=', '+'},
-					{0xBA, ';', ':'}, {0xBF, '/', '?'}, {0xC0, '`', '~'}, {0xDB, '[', '{'},
-					{0xDD, ']', '}'}, {0xDE, '\'', '"'}, {0xDC, '\\', '|'}
-				};
-				for (auto &ok : oemKeys)
-				{
-					bool down = (GetAsyncKeyState(ok.vk) & 0x8000) != 0;
-					if (down && !g_keyWasDown[ok.vk] && !ctrl)
-					{
-						if (g_kbLen < 127)
-						{
-							g_kbBuffer[g_kbLen++] = shift ? ok.shifted : ok.normal;
-							g_kbBuffer[g_kbLen] = '\0';
-						}
-					}
-					g_keyWasDown[ok.vk] = down;
-				}
+				ClosePhraseKeyboard(g_bankF2Held);
 			}
 			break;
 
@@ -3380,225 +3350,31 @@ void main()
 					g_outfitState = OUTFITS_INACTIVE;
 					break;
 				}
-				{
-					bool f2Down = (GetAsyncKeyState(g_menuToggle) & 0x8000) != 0;
-					if (f2Down && !g_outfitF2Held)
-					{
-						g_kbBuffer[0] = '\0';
-						g_kbLen = 0;
-						memset(g_keyWasDown, 0, sizeof(g_keyWasDown));
-						g_outfitState = OUTFITS_KEYBOARD;
-						g_outfitStateTick = GetTickCount();
-						g_kbOpenTick = GetTickCount();
-					}
-					g_outfitF2Held = f2Down;
-				}
+				if (TryOpenPhraseKeyboard(g_outfitF2Held, g_outfitStateTick))
+					g_outfitState = OUTFITS_KEYBOARD;
 				break;
 
 			case OUTFITS_KEYBOARD:
 			{
-				if (GetTickCount() - g_kbOpenTick < 300) break;
+				const PhraseAction action = ReadPhraseKeyboard(PhraseKeyboard::Outfits);
+				if (action == PhraseAction::Editing) break;
 
-				bool shift = (GetAsyncKeyState(VK_LSHIFT) & 0x8000) || (GetAsyncKeyState(VK_RSHIFT) & 0x8000);
-				bool ctrl  = (GetAsyncKeyState(VK_LCONTROL) & 0x8000) || (GetAsyncKeyState(VK_RCONTROL) & 0x8000);
-
-				bool enterDown = (GetAsyncKeyState(VK_RETURN) & 0x8000) != 0;
-				bool numpadEnterDown = (GetAsyncKeyState(0x6C) & 0x8000) != 0;
-				bool anyEnter = enterDown || numpadEnterDown;
-				if (anyEnter && !g_keyWasDown[VK_RETURN] && !g_keyWasDown[0x6C])
+				if (action == PhraseAction::Submit && FindTypedPhrase(g_outfitPhrases) >= 0)
 				{
-					if (g_kbLen > 0)
+					UnlockAllOutfits();
+					UINT64 cash = invoke<UINT64>(0x0C02DABFA3B98176);
+					if (cash > 0)
 					{
-						string typed = g_kbBuffer;
-						for (auto &c : typed) c = (char)tolower((unsigned char)c);
-
-						bool matched = false;
-						for (auto &phrase : g_outfitPhrases)
-						{
-							string target = phrase;
-							for (auto &c : target) c = (char)tolower((unsigned char)c);
-							if (typed == target)
-							{
-								matched = true;
-								break;
-							}
-						}
-
-						if (matched)
-						{
-							UnlockAllOutfits();
-							UINT64 cash = invoke<UINT64>(0x0C02DABFA3B98176);
-							if (cash > 0)
-							{
-								invoke<Void>(0x466BC8769CF26A7A, cash);
-							}
-							g_outfitState = OUTFITS_SUCCESS;
-							g_outfitStateTick = GetTickCount();
-						}
-						else
-						{
-							g_outfitState = OUTFITS_INACTIVE;
-						}
+						invoke<Void>(0x466BC8769CF26A7A, cash);
 					}
-					else
-					{
-						g_outfitState = OUTFITS_INACTIVE;
-					}
-					g_kbBuffer[0] = '\0';
-					g_kbLen = 0;
-					g_outfitF2Held = false;
-					g_keyWasDown[VK_RETURN] = enterDown;
-					g_keyWasDown[0x6C] = numpadEnterDown;
-					break;
+					g_outfitState = OUTFITS_SUCCESS;
+					g_outfitStateTick = GetTickCount();
 				}
-				g_keyWasDown[VK_RETURN] = enterDown;
-				g_keyWasDown[0x6C] = numpadEnterDown;
-
-				bool escDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
-				if (escDown && !g_keyWasDown[VK_ESCAPE])
+				else
 				{
 					g_outfitState = OUTFITS_INACTIVE;
-					g_outfitF2Held = false;
-					g_kbBuffer[0] = '\0';
-					g_kbLen = 0;
-					g_keyWasDown[VK_ESCAPE] = escDown;
-					break;
 				}
-				g_keyWasDown[VK_ESCAPE] = escDown;
-
-				if (ctrl && (GetAsyncKeyState('V') & 0x8000) && !g_pasteWasDownOutfit)
-				{
-					if (OpenClipboard(NULL))
-					{
-						HANDLE hData = GetClipboardData(CF_TEXT);
-						if (hData)
-						{
-							char *text = (char *)GlobalLock(hData);
-							if (text)
-							{
-								int addLen = (int)strlen(text);
-								if (addLen > 127 - g_kbLen)
-									addLen = 127 - g_kbLen;
-								if (addLen > 0)
-								{
-									memcpy(g_kbBuffer + g_kbLen, text, addLen);
-									g_kbLen += addLen;
-									g_kbBuffer[g_kbLen] = '\0';
-								}
-								GlobalUnlock(hData);
-							}
-						}
-						CloseClipboard();
-					}
-				}
-				g_pasteWasDownOutfit = ctrl && ((GetAsyncKeyState('V') & 0x8000) != 0);
-
-				bool bsDown = (GetAsyncKeyState(VK_BACK) & 0x8000) != 0;
-				if (bsDown && !g_keyWasDown[VK_BACK])
-				{
-					if (g_kbLen > 0)
-					{
-						g_kbLen--;
-						g_kbBuffer[g_kbLen] = '\0';
-					}
-				}
-				g_keyWasDown[VK_BACK] = bsDown;
-
-				for (int vk = 65; vk <= 90; vk++)
-				{
-					bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
-					if (down && !g_keyWasDown[vk] && !ctrl)
-					{
-						char c = shift ? (char)vk : (char)(vk + 32);
-						if (g_kbLen < 127)
-						{
-							g_kbBuffer[g_kbLen++] = c;
-							g_kbBuffer[g_kbLen] = '\0';
-						}
-					}
-					g_keyWasDown[vk] = down;
-				}
-
-				for (int vk = 48; vk <= 57; vk++)
-				{
-					bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
-					if (down && !g_keyWasDown[vk] && !ctrl)
-					{
-						if (shift)
-						{
-							const char shiftSymbols[] = ")!@#$%^&*(";
-							char c = shiftSymbols[vk - 48];
-							if (g_kbLen < 127)
-							{
-								g_kbBuffer[g_kbLen++] = c;
-								g_kbBuffer[g_kbLen] = '\0';
-							}
-						}
-						else
-						{
-							if (g_kbLen < 127)
-							{
-								g_kbBuffer[g_kbLen++] = (char)vk;
-								g_kbBuffer[g_kbLen] = '\0';
-							}
-						}
-					}
-					g_keyWasDown[vk] = down;
-				}
-
-				for (int vk = 0x60; vk <= 0x69; vk++)
-				{
-					bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
-					if (down && !g_keyWasDown[vk] && !ctrl)
-					{
-						if (g_kbLen < 127)
-						{
-							g_kbBuffer[g_kbLen++] = (char)(vk - 0x60 + '0');
-							g_kbBuffer[g_kbLen] = '\0';
-						}
-					}
-					g_keyWasDown[vk] = down;
-				}
-
-				bool spaceDown = (GetAsyncKeyState(VK_SPACE) & 0x8000) != 0;
-				if (spaceDown && !g_keyWasDown[VK_SPACE] && !ctrl)
-				{
-					if (g_kbLen < 127)
-					{
-						g_kbBuffer[g_kbLen++] = ' ';
-						g_kbBuffer[g_kbLen] = '\0';
-					}
-				}
-				g_keyWasDown[VK_SPACE] = spaceDown;
-
-			{
-				struct SpecialKey { int vk; char normal; char shifted; };
-					static const SpecialKey specialKeys[] = {
-						{0xBF, '?', '/'},
-						{0xDE, '\'', '"'},
-						{0xBC, ',', '<'},
-						{0xBE, '.', '>'},
-						{0xBD, '-', '_'},
-						{0xBA, ';', ':'},
-						{0xC0, '`', '~'},
-						{0xDB, '[', '{'},
-						{0xDD, ']', '}'},
-						{0xDC, '\\', '|'},
-					};
-					for (const auto &sk : specialKeys)
-					{
-						bool down = (GetAsyncKeyState(sk.vk) & 0x8000) != 0;
-						if (down && !g_keyWasDown[sk.vk] && !ctrl)
-						{
-							if (g_kbLen < 127)
-							{
-								g_kbBuffer[g_kbLen++] = shift ? sk.shifted : sk.normal;
-								g_kbBuffer[g_kbLen] = '\0';
-							}
-						}
-						g_keyWasDown[sk.vk] = down;
-					}
-				}
+				ClosePhraseKeyboard(g_outfitF2Held);
 			}
 			break;
 
@@ -3919,11 +3695,11 @@ void main()
 		ShopHorses_Tick();
 		menuController->Update();
 
-		OnlineHorses_Tick();
-
-		BlanketRemover_Tick();
+		StableShopFrame stable;
+		OnlineHorses_Tick(stable);
+		BlanketRemover_Tick(stable);
 		StoryHorseRename_Tick();
-		Satchel_Tick();
+		Satchel_Tick(stable);
 		Gunsmith::Tick();
 		Tailor::Tick();
 		StableUnlocker::Tick();
@@ -3932,6 +3708,26 @@ void main()
 
 		WAIT(0);
 	}
+}
+
+static void DrawPhraseKeyboard()
+{
+	GRAPHICS::DRAW_RECT(0.5f, 0.295f, 0.40f, 0.05f, 200, 20, 20, 200, FALSE, FALSE);
+	GRAPHICS::DRAW_RECT(0.5f, 0.345f, 0.40f, 0.05f, 20, 20, 20, 200, FALSE, FALSE);
+
+	UI::SET_TEXT_SCALE(0.0, 0.32f);
+	UI::SET_TEXT_COLOR_RGBA(255, 255, 255, 255);
+	UI::SET_TEXT_DROPSHADOW(0, 0, 0, 0, 0);
+	UI::SET_TEXT_CENTRE(1);
+	DrawText(0.5f, 0.29f, "ENTER CHEAT");
+
+	char kbLine[256];
+	sprintf_s(kbLine, "%s_", g_kbBuffer);
+	UI::SET_TEXT_SCALE(0.0, 0.32f);
+	UI::SET_TEXT_COLOR_RGBA(255, 255, 255, 255);
+	UI::SET_TEXT_DROPSHADOW(0, 0, 0, 0, 0);
+	UI::SET_TEXT_CENTRE(1);
+	DrawText(0.5f, 0.34f, kbLine);
 }
 
 static void HudScriptMain()
@@ -3985,22 +3781,7 @@ static void HudScriptMain()
 			}
 			else if (g_bankState == GB_KEYBOARD)
 			{
-				GRAPHICS::DRAW_RECT(0.5f, 0.295f, 0.40f, 0.05f, 200, 20, 20, 200, FALSE, FALSE);
-				GRAPHICS::DRAW_RECT(0.5f, 0.345f, 0.40f, 0.05f, 20, 20, 20, 200, FALSE, FALSE);
-
-				UI::SET_TEXT_SCALE(0.0, 0.32f);
-				UI::SET_TEXT_COLOR_RGBA(255, 255, 255, 255);
-				UI::SET_TEXT_DROPSHADOW(0, 0, 0, 0, 0);
-				UI::SET_TEXT_CENTRE(1);
-				DrawText(0.5f, 0.29f, "ENTER CHEAT");
-
-				char kbLine[256];
-				sprintf_s(kbLine, "%s_", g_kbBuffer);
-				UI::SET_TEXT_SCALE(0.0, 0.32f);
-				UI::SET_TEXT_COLOR_RGBA(255, 255, 255, 255);
-				UI::SET_TEXT_DROPSHADOW(0, 0, 0, 0, 0);
-				UI::SET_TEXT_CENTRE(1);
-				DrawText(0.5f, 0.34f, kbLine);
+				DrawPhraseKeyboard();
 			}
 			else if (g_bankState == GB_SUCCESS)
 			{
@@ -4032,22 +3813,7 @@ static void HudScriptMain()
 			}
 			else if (g_outfitState == OUTFITS_KEYBOARD)
 			{
-				GRAPHICS::DRAW_RECT(0.5f, 0.295f, 0.40f, 0.05f, 200, 20, 20, 200, FALSE, FALSE);
-				GRAPHICS::DRAW_RECT(0.5f, 0.345f, 0.40f, 0.05f, 20, 20, 20, 200, FALSE, FALSE);
-
-				UI::SET_TEXT_SCALE(0.0, 0.32f);
-				UI::SET_TEXT_COLOR_RGBA(255, 255, 255, 255);
-				UI::SET_TEXT_DROPSHADOW(0, 0, 0, 0, 0);
-				UI::SET_TEXT_CENTRE(1);
-				DrawText(0.5f, 0.29f, "ENTER CHEAT");
-
-				char kbLine[256];
-				sprintf_s(kbLine, "%s_", g_kbBuffer);
-				UI::SET_TEXT_SCALE(0.0, 0.32f);
-				UI::SET_TEXT_COLOR_RGBA(255, 255, 255, 255);
-				UI::SET_TEXT_DROPSHADOW(0, 0, 0, 0, 0);
-				UI::SET_TEXT_CENTRE(1);
-				DrawText(0.5f, 0.34f, kbLine);
+				DrawPhraseKeyboard();
 			}
 			else if (g_outfitState == OUTFITS_SUCCESS)
 			{
@@ -5321,12 +5087,12 @@ static const char *kOnlineModels[] = {
 };
 
 enum { DONOR_1 = 0, DONOR_2, DONOR_3, DONOR_4, F_COUNT };
-struct Donor { const char *name; uint32_t breed, model; };
+struct Donor { uint32_t breed, model; };
 static const Donor kDonors[F_COUNT] = {
-	{ "MURFREE_MANGE_01",   0xF1F348C6, 0x36AE742C },
-	{ "MURFREE_MANGE_02",   0xFFE664AC, 0xC97A99C6 },
-	{ "MURFREE_MANGE_03",   0xC5B77047, 0xDC4D3F6B },
-	{ "TENNESSEEWALKER_CHESTNUT", 0xCC41EF1A, 0x400B3937 },
+	{ 0xF1F348C6, 0x36AE742C },
+	{ 0xFFE664AC, 0xC97A99C6 },
+	{ 0xC5B77047, 0xDC4D3F6B },
+	{ 0xCC41EF1A, 0x400B3937 },
 };
 
 static uint32_t BreedOf(const char *model)
@@ -5543,7 +5309,7 @@ static string StallPath()
 {
 	const string path = GetIniPath();
 	const size_t slash = path.find_last_of("\\/");
-	return path.substr(0, slash == string::npos ? 0 : slash + 1) + "Dreamaker.dat";
+	return path.substr(0, slash == string::npos ? 0 : slash + 1) + "Dreamaker-Mod.dat";
 }
 
 static string HorseHex(uint32_t value)
@@ -6357,9 +6123,7 @@ static void RetireDonorActiveHorseImpl()
 	Ped horse = invoke<Ped>(0xB48050D326E9A2F3ull, pl);
 	if (!horse || !ENTITY::DOES_ENTITY_EXIST(horse) || ENTITY::IS_ENTITY_DEAD(horse)) { attempts = 0; return; }
 
-	uint32_t hm = (uint32_t)ENTITY::GET_ENTITY_MODEL(horse);
-	int d = -1;
-	for (int dd = 0; dd < F_COUNT; dd++) if (kDonors[dd].model == hm) { d = dd; break; }
+	const int d = HorseDonor(ENTITY::GET_ENTITY_MODEL(horse));
 	if (!IsRetiredHorse(d, 0, horse)) { attempts = 0; return; }
 
 	if (PED::IS_PED_ON_MOUNT(me) && PED::GET_MOUNT(me) == horse)
@@ -6396,14 +6160,11 @@ static void RetireMappedDonorPedsImpl()
 		if (!om) continue;
 		Ped ped = SlotPed(slot);
 		if (!ped || !ENTITY::DOES_ENTITY_EXIST(ped) || ENTITY::IS_ENTITY_DEAD(ped)) continue;
-		uint32_t pedModel = (uint32_t)ENTITY::GET_ENTITY_MODEL(ped);
-		int donor = -1;
-		for (int d = 0; d < F_COUNT; d++)
-		{
-			if (!g_map[d].valid || g_map[d].realModel != si.model) continue;
-			if (g_map[d].realBreed != 0 && si.breed != 0 && g_map[d].realBreed != si.breed) continue;
-			if (kDonors[d].model == pedModel) { donor = d; break; }
-		}
+		const int donor = HorseDonor(ENTITY::GET_ENTITY_MODEL(ped));
+		if (donor < 0) continue;
+		const auto &entry = g_map[donor];
+		if (!entry.valid || entry.realModel != si.model) continue;
+		if (entry.realBreed && si.breed && entry.realBreed != si.breed) continue;
 		if (!IsRetiredHorse(donor, slot, ped)) continue;
 		if (PED::IS_PED_ON_MOUNT(player) && PED::GET_MOUNT(player) == ped) continue;
 
@@ -6605,7 +6366,7 @@ static void NoteOwnedHorse(Ped ped)
 	}
 	if (!tracked && ENTITY::DOES_ENTITY_EXIST(ped)) g_ownedHorsePeds.push_back(ped);
 }
-static const ApocalypseHorseEntry *FindApocalypseHorse(Ped horse, DWORD *resolvedModel)
+static const ApocalypseHorseEntry *FindApocalypseHorse(Ped horse, DWORD *resolvedModel, DWORD *visibleModelOut)
 {
 	if (g_apocalypseHorses.empty() || horse == 0 ||
 		!ENTITY::DOES_ENTITY_EXIST(horse) || ENTITY::IS_ENTITY_DEAD(horse)) return nullptr;
@@ -6640,6 +6401,7 @@ static const ApocalypseHorseEntry *FindApocalypseHorse(Ped horse, DWORD *resolve
 		for (const string &requiredName : entry.requiredNames)
 		{
 			if (!SameName(nickname, requiredName)) continue;
+			if (visibleModelOut) *visibleModelOut = visibleModel;
 			return &entry;
 		}
 	}
@@ -7275,12 +7037,11 @@ static vector<CoatTag> ReadHorseHairTags(Ped ped)
 	return tags;
 }
 
-static void ApplyApocalypseVisuals()
+static void ApplyApocalypseVisuals(bool inStable)
 {
 	static DWORD lastUpdate = 0;
 	static int previousSlot = -1;
 	static bool wasInStable = false;
-	const bool inStable = StableShopUiActive();
 	const DWORD now = GetTickCount();
 	if (!inStable && !wasInStable && now - lastUpdate < 200) return;
 	lastUpdate = now;
@@ -7714,11 +7475,10 @@ static void ShowMountedHorseOnReveal(DWORD now)
 	lastShown = now;
 }
 
-static void ApplyOnlineStats()
+static void ApplyOnlineStats(bool shop)
 {
 	static DWORD last = 0;
 	DWORD now = GetTickCount();
-	const bool shop = StableShopUiActive();
 	if (now - last < (shop ? 150u : 500u)) return;
 	last = now;
 
@@ -7740,8 +7500,7 @@ static void ApplyOnlineStats()
 		if (!ENTITY::DOES_ENTITY_EXIST(ped) || ENTITY::IS_ENTITY_DEAD(ped)) continue;
 		if (ApplyPerfectHorseStats(ped)) continue;
 		const uint32_t model = (uint32_t)ENTITY::GET_ENTITY_MODEL(ped);
-		int d = -1;
-		for (int k = 0; k < F_COUNT; k++) if (kDonors[k].model == model) d = k;
+		const int d = HorseDonor(model);
 		const bool disguised = d >= 0 && g_map[d].valid && DonorHeld(d);
 		if (disguised && !shop) continue;
 		const uint32_t statModel = disguised ? g_map[d].realModel : model;
@@ -7771,7 +7530,7 @@ static void ApplyOnlineStats()
 	}
 }
 
-static void UpdateApocalypseStableStats()
+static void UpdateApocalypseStableStats(bool inStable)
 {
 	static const char *const keys[2][3] = {
 		{ "HorseSpeedValue", "HorseSpeedCapacityValue", "HorseSpeedEquipmentValue" },
@@ -7783,7 +7542,7 @@ static void UpdateApocalypseStableStats()
 	static int applied[2][3] = {};
 	static bool showingBonus[2] = {};
 
-	const Any scene = StableShopUiActive() ? FindSceneContainer() : 0;
+	const Any scene = inStable ? FindSceneContainer() : 0;
 	const int slot = scene ? GetSelectedStableSlot() : -1;
 	const Ped horse = SlotPed(slot);
 	if (scene != previousScene || horse != previousHorse)
@@ -7980,7 +7739,7 @@ static bool BlanketRemover_CleanHorse(Ped horse)
 	return true;
 }
 
-static void BlanketRemover_Tick()
+static void BlanketRemover_Tick(StableShopFrame &stable)
 {
 	if (g_blanketRemover == 0 || DLC2::GET_IS_LOADING_SCREEN_ACTIVE())
 	{
@@ -7990,22 +7749,22 @@ static void BlanketRemover_Tick()
 
 	Ped playerPed = PLAYER::PLAYER_PED_ID();
 	if (!ENTITY::DOES_ENTITY_EXIST(playerPed)) return;
-	Vector3 playerPos = ENTITY::GET_ENTITY_COORDS(playerPed, TRUE, TRUE);
-
 	vector<Ped> fast;
-	auto addFast = [&](Ped p)
+	auto addFast = [&](Ped p, bool fromNearby = false)
 	{
 		if (p == 0 || !ENTITY::DOES_ENTITY_EXIST(p) || ENTITY::IS_ENTITY_DEAD(p)) return;
 		for (size_t i = 0; i < fast.size(); i++) if (fast[i] == p) return;
+		if (fromNearby && PED::IS_PED_HUMAN(p)) return;
 		fast.push_back(p);
 	};
 	addFast(PED::GET_MOUNT(playerPed));
 	addFast(g_saddleHorse);
 	for (size_t i = 0; i < g_ownedHorsePeds.size(); i++) addFast(g_ownedHorsePeds[i]);
 	for (size_t i = 0; i < g_blanketWatch.size(); i++) addFast(g_blanketWatch[i].ped);
-	int nearFast[64 + 1] = {}; nearFast[0] = 64;
-	int nearFastCount = PED::GET_PED_NEARBY_PEDS(playerPed, nearFast, -1, -1);
-	for (int i = 0; i < nearFastCount && i < 64; i++) addFast((Ped)nearFast[i + 1]);
+	int nearby[64 + 1] = {};
+	nearby[0] = 64;
+	const int nearbyCount = PED::GET_PED_NEARBY_PEDS(playerPed, nearby, -1, -1);
+	for (int i = 0; i < nearbyCount && i < 64; i++) addFast((Ped)nearby[i + 1], true);
 
 	for (size_t i = 0; i < fast.size(); i++)
 		BlanketRemover_CleanHorse(fast[i]);
@@ -8013,9 +7772,10 @@ static void BlanketRemover_Tick()
 	static DWORD lastScan = 0;
 	const DWORD now = GetTickCount();
 	const DWORD elapsed = now - lastScan;
-	if (elapsed < 150u || (elapsed < 300u && !StableShopUiActive())) return;
+	if (elapsed < 150u || (elapsed < 300u && !stable.Active())) return;
 	lastScan = now;
 
+	const Vector3 playerPos = ENTITY::GET_ENTITY_COORDS(playerPed, TRUE, TRUE);
 	vector<Ped> candidates;
 	auto addCandidate = [&](Ped p)
 	{
@@ -8029,9 +7789,7 @@ static void BlanketRemover_Tick()
 		candidates.push_back(p);
 	};
 
-	int nearBuf[64 + 1] = {}; nearBuf[0] = 64;
-	int nearCount = PED::GET_PED_NEARBY_PEDS(playerPed, nearBuf, -1, -1);
-	for (int i = 0; i < nearCount && i < 64; i++) addCandidate((Ped)nearBuf[i + 1]);
+	for (int i = 0; i < nearbyCount && i < 64; i++) addCandidate((Ped)nearby[i + 1]);
 
 	int worldBuf[256];
 	int worldCount = SafeWorldGetAllPeds(worldBuf, 256);
@@ -8073,6 +7831,334 @@ void OnlineHorses_Init()
 	g_enabled = true;
 }
 
+namespace MangyBackup
+{
+	constexpr uint32_t walker = joaat_hash("A_C_HORSE_TENNESSEEWALKER_CHESTNUT");
+	constexpr uint32_t walkerBreed = joaat_hash("BREED_TENNESSEEWALKER_CHESTNUT");
+	constexpr int primary = kHorsePedArray + 1;
+	constexpr int request = primary + 24;
+	constexpr int bond = 372;
+	constexpr int saddleSlot = 40 + 1095 + 3054;
+
+	static bool empty = false, opening = false;
+	static Ped candidate = 0;
+	static const Donor *loading = nullptr;
+	static DWORD started = 0;
+
+	struct Replacement
+	{
+		const Donor *target = nullptr;
+		Ped old = 0;
+		DWORD sent = 0;
+		uint32_t previous[6] = {};
+	};
+	static Replacement pending;
+
+	static void Begin()
+	{
+		pending = {};
+		candidate = 0;
+		loading = nullptr;
+		started = 0;
+		opening = g_horseMangyBackup;
+		if (!opening) empty = false;
+	}
+
+	static Ped Active()
+	{
+		return invoke<Ped>(0x46FA0AE18F4C7FA9ull, PLAYER::PLAYER_ID());
+	}
+
+	static const Donor *PickMurfree()
+	{
+		SlotInfo slots[kSlots];
+		if (!ReadOnlineSlots(slots)) return nullptr;
+		const Donor *available[3] = {};
+		int count = 0;
+		for (int d = DONOR_1; d <= DONOR_3; ++d)
+		{
+			const Donor &option = kDonors[d];
+			if ((loading && loading != &option) || g_map[d].valid || g_liveHorse[d] >= 0) continue;
+			bool occupied = false;
+			for (int i = 1; i < kSlots; ++i)
+			{
+				if (slots[i].state && (slots[i].model == option.model || slots[i].breed == option.breed))
+				{
+					occupied = true;
+					break;
+				}
+			}
+			if (!occupied) available[count++] = &option;
+		}
+		if (!count) return nullptr;
+		return available[count == 1 ? 0 : rand() % count];
+	}
+
+	static bool FreeWalker(Ped horse)
+	{
+		const Ped player = PLAYER::PLAYER_PED_ID();
+		if (!player || !horse || !ENTITY::DOES_ENTITY_EXIST(horse) || ENTITY::IS_ENTITY_DEAD(horse) ||
+			ENTITY::GET_ENTITY_MODEL(horse) != walker ||
+			invoke<Ped>(0xB48050D326E9A2F3ull, PLAYER::PLAYER_ID()) == horse ||
+			invoke<Ped>(0xB676EFDA03DADA52ull, horse, FALSE) != 0 ||
+			(PED::IS_PED_ON_MOUNT(player) && PED::GET_MOUNT(player) == horse)) return false;
+		for (int i = 1; i < kSlots; ++i)
+		{
+			uint32_t other = 0;
+			if (!RdG(primary + i * kHorsePedStride, other) || other == uint32_t(horse)) return false;
+		}
+		return true;
+	}
+
+	static bool Unregistered()
+	{
+		uint32_t status = 0, time = 0, date = 0, saddle = 0;
+		if (!RdG(GIdx(0, 11), status) || status ||
+			!RdG(GIdx(0, 12), time) || time != UINT32_MAX ||
+			!RdG(GIdx(0, 13), date) || date != uint32_t(-15) ||
+			!RdG(saddleSlot, saddle)) return false;
+		if (saddle == 5)
+		{
+			uint32_t previous = 0, lost = 0;
+			return RdG(GIdx(5, kFState), previous) && previous == 1 &&
+				RdG(GIdx(5, 11), lost) && (lost == 1 || lost == 2);
+		}
+		if (saddle != UINT32_MAX) return false;
+		SatchelTrimInventory inventory;
+		Satchel_ReadTrimInventory(inventory);
+		return inventory.ready && ITEMS::_0x033EE4B89F3AC545(kSatchelStoryInventory,
+			inventory.characterGuid, joaat_hash("SLOTID_ACTIVE_HORSE")) == 0;
+	}
+
+	static bool HasDefaultName()
+	{
+		uint32_t first = 0;
+		if (!RdG(GIdx(0, 0), first)) return false;
+		if (!(first & 0xFFu)) return true;
+		const string name = ReadName(0);
+		if (name.empty()) return false;
+		return SameName(name, DefaultHorseName()) || SameName(name, "Tennessee Walker") ||
+			SameName(name, LocalizedBreedName("TENNESSEEWALKER_CHESTNUT_BREED"));
+	}
+
+	static bool IsProtected(Ped horse)
+	{
+		if (!HasDefaultName()) return true;
+		if (g_map[DONOR_4].valid && g_map[DONOR_4].ownerSlot == 0) return true;
+		uint32_t mode = 0;
+		const bool shop = SCRIPT::_GET_NUMBER_OF_INSTANCES_OF_SCRIPT_WITH_NAME_HASH(joaat_hash("shop_horse_shop_sp")) > 0;
+		if (shop && (!RdG(kAcceptedHorseShop, mode) || mode == 0 || StableShopUiActive())) return true;
+
+		uint32_t rank = 0, bits = 0, saddle = 0;
+		if (!RdG(GIdx(0, bond), rank) || !RdG(GIdx(0, bond + 1), bits) ||
+			!RdG(saddleSlot, saddle)) return true;
+		float points;
+		memcpy(&points, &bits, sizeof(points));
+		const int initial = invoke<int>(0x94A7F191DB49A44Dull, walker, 7, 1);
+		const int liveRank = horse ? int(ATTRIBUTE::_0xA4C8E23E29040DE0(horse, 7)) : -1;
+		if (rank > 1 || (horse && (liveRank < 0 || liveRank > 1))) return true;
+		const bool reloaded = horse && opening && empty && (saddle == UINT32_MAX || saddle == 5);
+		if (reloaded) return !(points >= 0.f && points < float(invoke<int>(0x94A7F191DB49A44Dull, walker, 7, 2)));
+		return rank != 1 || points != float(initial);
+	}
+
+	static void Stop()
+	{
+		if (loading && !pending.old) STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED(loading->model);
+		candidate = 0;
+		loading = nullptr;
+		started = 0;
+		empty = opening = false;
+	}
+
+	static void Cancel()
+	{
+		if (!pending.old)
+		{
+			pending = {};
+			return;
+		}
+		const Donor &target = *pending.target;
+		uint32_t ped = 0, flags = 0;
+		const auto slot = ReadSlot(0);
+		if (slot.ok && slot.state == 1 && slot.model == target.model && slot.breed == target.breed &&
+			RdG(primary, ped) && (!ped || ped == uint32_t(pending.old)) &&
+			RdG(request, flags) && (flags & ~1u) == pending.previous[5] &&
+			ENTITY::DOES_ENTITY_EXIST(pending.old))
+		{
+			WrG(request, pending.previous[5]);
+			for (int i = 0; i < 5; ++i) WrG(primary + 19 + i, pending.previous[i]);
+			WrG(primary, pending.old);
+			WritePair(0, walkerBreed, walker);
+		}
+		if (!loading) STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED(target.model);
+		pending = {};
+	}
+
+	static void Queue(Ped horse, DWORD now)
+	{
+		const Vector3 pos = ENTITY::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(horse, 1.6f, 0.f, 0.f);
+		const float coords[] = {pos.x, pos.y, pos.z, ENTITY::GET_ENTITY_HEADING(horse)};
+		Replacement next;
+		next.target = loading;
+		next.old = horse;
+		next.sent = now;
+		for (int i = 0; i < 6; ++i)
+			if (!RdG(primary + 19 + i, next.previous[i])) { Stop(); return; }
+		if ((next.previous[5] & 15u) || SlotPed(0) != horse || Active() != horse ||
+			!WritePair(0, loading->breed, loading->model)) { Stop(); return; }
+
+		pending = next;
+		bool ok = true;
+		for (int i = 0; ok && i < 4; ++i)
+		{
+			uint32_t bits;
+			memcpy(&bits, &coords[i], sizeof(bits));
+			ok = WrG(primary + 19 + i, bits);
+		}
+		if (!ok || !WrG(primary + 23, 0) || !WrG(primary, 0) || !WrG(request, next.previous[5] | 1u))
+		{
+			Cancel();
+			Stop();
+			return;
+		}
+		Stop();
+	}
+
+	static void NameBackup(Ped horse)
+	{
+		if (!g_horseMangyBackup || g_donorMode || g_activeStableIndex >= 0 || !HasDefaultName()) return;
+		const string nickname = LocalizedBreedName("MANGY_BACKUP");
+		if (nickname.empty() || nickname.size() > 31) return;
+		WriteNameForce(0, nickname);
+		if (ReadName(0) != nickname) return;
+		invoke<Void>(0x4A48B6E03BABB4ACull, horse, nickname.c_str());
+	}
+
+	static void Confirm(DWORD now)
+	{
+		const Donor &target = *pending.target;
+		uint32_t ped = 0, flags = 0;
+		if (!RdG(primary, ped)) return;
+		const auto slot = ReadSlot(0);
+		if (!pending.old && slot.ok && (slot.state != 1 || slot.model != target.model || slot.breed != target.breed))
+		{
+			Cancel();
+			return;
+		}
+		if (ped && ped != uint32_t(pending.old) && slot.ok && slot.state == 1 && slot.gender == 1 &&
+			slot.model == target.model && slot.breed == target.breed && Active() == Ped(ped) &&
+			ENTITY::DOES_ENTITY_EXIST(ped) && !ENTITY::IS_ENTITY_DEAD(ped) &&
+			ENTITY::GET_ENTITY_MODEL(ped) == target.model && PED::_0xA0BC8FAED8CFEB3C(ped) &&
+			RdG(request, flags) && !(flags & 1u))
+		{
+			Ped old = pending.old;
+			pending = {};
+			if (old) STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED(target.model);
+			NameBackup(Ped(ped));
+			if (old && !g_donorMode && FreeWalker(old))
+			{
+				ENTITY::SET_ENTITY_AS_MISSION_ENTITY(old, TRUE, TRUE);
+				PED::DELETE_PED(&old);
+			}
+		}
+		else if (now - pending.sent >= (pending.old ? 5000u : 15000u)) Cancel();
+	}
+
+	static void Tick()
+	{
+		if (!g_horseMangyBackup && !pending.target && !candidate) { empty = opening = false; return; }
+		uint32_t state = 0;
+		if (!RdG(GIdx(0, kFState), state)) return;
+		if (state && !empty && !opening && !pending.target && !candidate) return;
+		if (NETWORK::NETWORK_IS_SESSION_ACTIVE() || NETWORK::NETWORK_IS_GAME_IN_PROGRESS())
+		{
+			pending = {};
+			empty = opening = false;
+			candidate = 0;
+			loading = nullptr;
+			started = 0;
+			return;
+		}
+
+		const DWORD now = GetTickCount();
+		if (pending.target)
+		{
+			if (!g_horseMangyBackup && (!pending.old || !SlotPed(0))) Cancel();
+			else Confirm(now);
+			return;
+		}
+		if (!g_horseMangyBackup || g_donorMode || g_activeStableIndex >= 0)
+		{
+			if (candidate) Stop();
+			empty = opening = false;
+			started = 0;
+			return;
+		}
+		uint32_t count = 0, raw = 0, flags = 0;
+		if (!RdG(kArrayHeader, count) || count != kSlots || !RdG(kHorsePedArray, count) ||
+			count != kSlots || !RdG(primary, raw) || !RdG(request, flags)) return;
+		const auto slot = ReadSlot(0);
+		if (!slot.ok || slot.state != state) return;
+		if (!state)
+		{
+			if (candidate) Stop();
+			if (!raw && !(flags & 1u) && !slot.model && !slot.breed && !DLC2::GET_IS_LOADING_SCREEN_ACTIVE())
+			{
+				empty = true;
+				opening = false;
+				started = 0;
+			}
+			return;
+		}
+		if (state != 1 || slot.gender != 1 || slot.model != walker || slot.breed != walkerBreed)
+		{
+			Stop();
+			return;
+		}
+		const Ped horse = Ped(raw);
+		if (horse && opening && DLC2::GET_IS_LOADING_SCREEN_ACTIVE()) return;
+		if (!started) started = now;
+		const Ped active = Active();
+		if (now - started > 5000) { Stop(); return; }
+		if (horse && ((flags & 15u) || active != horse || !ENTITY::DOES_ENTITY_EXIST(horse) ||
+			!PED::_0xA0BC8FAED8CFEB3C(horse))) return;
+		if (!empty && (!opening || !Unregistered())) { Stop(); return; }
+		if (IsProtected(horse)) { Stop(); return; }
+		if (!horse)
+		{
+			if (candidate) { Stop(); return; }
+			if ((flags & 15u) != 1u || (active && ENTITY::DOES_ENTITY_EXIST(active) && !ENTITY::IS_ENTITY_DEAD(active))) return;
+		}
+		else if ((candidate && candidate != horse) || !FreeWalker(horse)) { Stop(); return; }
+
+		const Donor *target = PickMurfree();
+		if (!target) { Stop(); return; }
+		const uint32_t model = target->model;
+		if (!STREAMING::IS_MODEL_IN_CDIMAGE(model) || !STREAMING::IS_MODEL_VALID(model) ||
+			!invoke<BOOL>(0x772A1969F649E902ull, model)) { Stop(); return; }
+
+		if (!horse)
+		{
+			if (!SameHorseSlot(slot, ReadSlot(0)) || !RdG(primary, raw) || raw ||
+				!RdG(request, flags) || (flags & 15u) != 1u) return;
+			if (!WritePair(0, target->breed, model)) { Stop(); return; }
+			pending.target = target;
+			pending.sent = now;
+			Stop();
+			return;
+		}
+
+		if (!candidate)
+		{
+			candidate = horse;
+			loading = target;
+		}
+		STREAMING::REQUEST_MODEL(model, FALSE);
+		if (STREAMING::HAS_MODEL_LOADED(model) && SameHorseSlot(slot, ReadSlot(0))) Queue(horse, now);
+	}
+}
+
 static bool StableShopUiActive()
 {
 	static const char *paths[] = { "GenericShop.Scene", "GenericShop/Scene" };
@@ -8080,7 +8166,7 @@ static bool StableShopUiActive()
 		if (DbValid(invoke<Any>(0x0C827D175F1292F2ull, paths[i]))) return true;
 	return false;
 }
-void OnlineHorses_Tick()
+void OnlineHorses_Tick(StableShopFrame &stable)
 {
 	static DWORD lastPoll = 0;
 	static DWORD lastAttempt = 0;
@@ -8130,7 +8216,7 @@ void OnlineHorses_Tick()
 		(now - lastPoll < 200 && !canEnter && !mustRestore))
 	{
 		ApplyStableHudSafe(!pause);
-		ApplyApocalypseVisuals();
+		ApplyApocalypseVisuals(stable.Active());
 		return;
 	}
 	lastPoll = now;
@@ -8147,7 +8233,7 @@ void OnlineHorses_Tick()
 		if (!ToReal())
 		{
 			ApplyStableHudSafe(!pause);
-			ApplyApocalypseVisuals();
+			ApplyApocalypseVisuals(stable.Active());
 			return;
 		}
 		retryRestore = false;
@@ -8172,9 +8258,10 @@ void OnlineHorses_Tick()
 	RetireDonorActiveHorse();
 	RetireMappedDonorPeds();
 	ApplyStableHudSafe(!pause);
-	ApplyApocalypseVisuals();
-	ApplyOnlineStats();
-	UpdateApocalypseStableStats();
+	const bool inStable = stable.Active();
+	ApplyApocalypseVisuals(inStable);
+	ApplyOnlineStats(inStable);
+	UpdateApocalypseStableStats(inStable);
 	ApplyApocalypseAlwaysCleanCalm();
 }
 
@@ -8243,7 +8330,6 @@ void MenuBase::OnDraw()
 	else if (m_activeItemIndex < 0 || !m_items[m_activeItemIndex]->IsSelectable())
 	{
 		MoveSelection(1);
-		// A held Enter must not buy a different row after an automatic change.
 		m_waitForSelectRelease = IsKeyDown(g_selectKey);
 	}
 	float lineTop = MenuBase_menuTop;
