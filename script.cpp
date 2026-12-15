@@ -1,11 +1,14 @@
 #include "script.h"
 
 #include <algorithm>
+#include <cmath>
 #include <array>
 #include <vector>
 #include <string>
 
 #include <Psapi.h>
+#include <intrin.h>
+#include <winver.h>
 
 #include <fstream>
 #include <sstream>
@@ -21,6 +24,7 @@ using namespace std;
 
 static void Satchel_Restore();
 static void HudScriptMain();
+namespace NoAutosaveAlert { static void Start(HMODULE module); static void Restore(); }
 static void Satchel_CancelScan();
 static bool Satchel_ReapScan();
 static bool SniperHook_Initialize();
@@ -54,6 +58,7 @@ static void NoForcedHolstering_Tick();
 static void StableNpcCalm_Tick();
 static void BlanketRemover_Tick(StableShopFrame &stable);
 static void HorseRaces_Tick();
+namespace FunctionalBandana { static void Tick(Ped ped); }
 static bool IsFaceCovered(Ped ped);
 static int SafeWorldGetAllPeds(int *arr, int n);
 static bool UnlockAllOutfits();
@@ -98,10 +103,12 @@ BOOL APIENTRY DllMain(HMODULE hInstance, DWORD reason, LPVOID lpReserved)
 		scriptRegister(hInstance, ScriptMain);
 		scriptRegisterAdditionalThread(hInstance, HudScriptMain);
 		keyboardHandlerRegister(OnKeyboardMessage);
+		NoAutosaveAlert::Start(hInstance);
 		break;
 	case DLL_PROCESS_DETACH:
 		if (!lpReserved)
 		{
+			NoAutosaveAlert::Restore();
 			Satchel_CancelScan();
 			Satchel_ReapScan();
 			Satchel_Restore();
@@ -149,6 +156,7 @@ int g_autoRename = 0;
 int g_blanketRemover = 0;
 static bool g_gunsmithUnlocker = false;
 static bool g_tailorUnlocker = false;
+static bool g_functionalBandana = false;
 static bool g_horseMangyBackup = false;
 static bool g_stableUnlocker = false;
 static bool g_horseRaces = false;
@@ -172,7 +180,8 @@ struct {
 
 const int NOW_PERIOD = 100, MAX_DOWN = 5000;
 
-void ProcessMarkerToggle();
+namespace RamHerbs { static void Configure(const string &path); }
+namespace WorldMarkers { static void ToggleFromKey(); }
 
 void OnKeyboardMessage(DWORD key, WORD repeats, BYTE scanCode, BOOL isExtended, BOOL isWithAlt, BOOL wasDownBefore, BOOL isUpNow)
 {
@@ -189,8 +198,8 @@ void OnKeyboardMessage(DWORD key, WORD repeats, BYTE scanCode, BOOL isExtended, 
 		keyStates[key].initialized = TRUE;
 	}
 
-	if (g_markerToggle != 0 && key == (DWORD)g_markerToggle && isUpNow)
-		ProcessMarkerToggle();
+	if (isUpNow && key == (g_markerToggle ? DWORD(g_markerToggle) : DWORD(VK_F3)))
+		WorldMarkers::ToggleFromKey();
 }
 
 bool IsKeyDown(DWORD key);
@@ -307,13 +316,33 @@ static vector<SpawnedPed> g_spawnedPeds;
 struct MarkerEntry
 {
 	string name;
-	float x, y, z;
-	int sprite;
+	float x = 0, y = 0, z = 0;
+	int sprite = 0;
+	int trophy = -1, rival = -1, horse = -1, legend = -1;
+	int currentSprite = 0, animalSprite = 1334667386;
+	Blip blip = 0;
+	Ped target = 0;
+	float lastX = 0, lastY = 0, lastZ = 0;
 };
 static vector<MarkerEntry> g_markers;
-static vector<Blip> g_markerBlips;
-static bool g_markersCreated = false;
 static bool g_markersVisible = false;
+static bool g_markersReady = false;
+
+static void PositionMarker(Blip blip, float x, float y, float z)
+{
+	if (g_markersVisible) RADAR::SET_BLIP_COORDS(blip, x, y, z);
+	else RADAR::SET_BLIP_COORDS(blip, -9999.0f, -9999.0f, 0.0f);
+}
+
+namespace WorldMarkers
+{
+	static SRWLOCK markerLock = SRWLOCK_INIT;
+	static volatile LONG pending = 0;
+	static void Reset();
+	static bool Parse(MarkerEntry &m, bool coords);
+	static void AddHunts();
+	static void Tick();
+}
 int g_markerToggle = 0;
 
 static bool g_spawnsDone = false;
@@ -1679,12 +1708,165 @@ static void Satchel_Tick(StableShopFrame &stable)
 	}
 }
 
+namespace NoAutosaveAlert
+{
+	static constexpr BYTE expected[] = {
+		0x44, 0x38, 0x25, 0xDB, 0x4B, 0xE5, 0x02, 0x74, 0x34, 0x44, 0x38, 0x25, 0x9E,
+		0x3B, 0xDF, 0x03, 0x74, 0x2B, 0x33, 0xD2, 0x4C, 0x8D, 0x45, 0x68, 0x8D, 0x4A,
+		0x2E, 0xE8, 0x2A, 0x24, 0x00, 0x00, 0x84, 0xC0, 0x0F, 0x84, 0xD4, 0x03, 0x00,
+		0x00, 0x44, 0x38, 0x65, 0x68, 0x75, 0x0F, 0xC7, 0x05, 0x8E, 0x27, 0xDF, 0x03,
+		0x0D, 0x00, 0x00, 0x00, 0xE9, 0xBF, 0x03, 0x00, 0x00, 0xC7, 0x05, 0x7F, 0x27,
+		0xDF, 0x03, 0x06, 0x00, 0x00, 0x00, 0x44, 0x88, 0x25, 0x94, 0x4B, 0xE5, 0x02,
+	};
+	static constexpr size_t branch = 7;
+	static constexpr BYTE skip = 0xEB;
+	static_assert(sizeof(expected) == 78 && expected[branch] == 0x74, "Autosave check");
+
+	static SRWLOCK startupLock = SRWLOCK_INIT;
+	static bool scriptStarted = false;
+	static BYTE *owned = nullptr;
+	static BYTE *requested = nullptr;
+	static ULONGLONG nextCheck = 0;
+	static unsigned attempts = 0;
+
+	static bool Supported(HMODULE image)
+	{
+		struct VersionInfo
+		{
+			WORD length, valueLength, type;
+			WCHAR key[16];
+			WORD padding;
+			VS_FIXEDFILEINFO file;
+		};
+		static_assert(offsetof(VersionInfo, file) == 40, "Version resource");
+		const auto resource = FindResourceW(image, MAKEINTRESOURCEW(1), MAKEINTRESOURCEW(16));
+		if (!resource || SizeofResource(image, resource) < sizeof(VersionInfo)) return false;
+		const auto loaded = LoadResource(image, resource);
+		const auto info = loaded ? static_cast<const VersionInfo *>(LockResource(loaded)) : nullptr;
+		return info && info->length >= sizeof(VersionInfo) && info->valueLength == sizeof(VS_FIXEDFILEINFO) &&
+			!memcmp(info->key, L"VS_VERSION_INFO", sizeof(info->key)) &&
+			info->file.dwSignature == VS_FFI_SIGNATURE && info->file.dwFileVersionMS == MAKELONG(0, 1) &&
+			info->file.dwFileVersionLS == MAKELONG(50, 1491);
+	}
+
+	static BYTE *Resolve(const string &path)
+	{
+		char value[8] = {};
+		if (GetPrivateProfileStringA("Config", "No_Autosave_Alert", "", value, sizeof(value), path.c_str()) != 1 ||
+			value[0] != '1') return nullptr;
+		const auto image = GetModuleHandleW(nullptr);
+		if (!image || image != GetModuleHandleW(L"RDR2.exe") || !Supported(image)) return nullptr;
+		return reinterpret_cast<BYTE *>(image) + 0x00BCA9E6;
+	}
+
+	static bool Swap(BYTE *address, BYTE from, BYTE to)
+	{
+		return static_cast<BYTE>(_InterlockedCompareExchange8(reinterpret_cast<volatile char *>(address),
+			static_cast<char>(to), static_cast<char>(from))) == from;
+	}
+
+	static bool Change(BYTE *site, bool enable)
+	{
+		const BYTE from = enable ? expected[branch] : skip;
+		const BYTE to = enable ? skip : expected[branch];
+		BYTE current[sizeof(expected)];
+		SIZE_T read = 0;
+		const auto process = GetCurrentProcess();
+		if (!ReadProcessMemory(process, site, current, sizeof(current), &read) || read != sizeof(current)) return false;
+		if (current[branch] != from) return !enable;
+		current[branch] = expected[branch];
+		if (memcmp(current, expected, sizeof(current))) return false;
+
+		BYTE *address = site + branch;
+		DWORD previous = 0, ignored = 0;
+		if (!VirtualProtect(address, 1, PAGE_EXECUTE_READWRITE, &previous)) return false;
+		const bool changed = Swap(address, from, to);
+		if ((!changed || FlushInstructionCache(process, address, 1)) &&
+			VirtualProtect(address, 1, previous, &ignored)) return changed;
+		if (changed && Swap(address, to, from)) FlushInstructionCache(process, address, 1);
+		VirtualProtect(address, 1, previous, &ignored);
+		return false;
+	}
+
+	static void Restore()
+	{
+		if (owned && Change(owned, false)) owned = nullptr;
+	}
+
+	static DWORD WINAPI EarlyStart(void *module)
+	{
+		BYTE *site = Resolve(GetIniPath());
+		while (site)
+		{
+			AcquireSRWLockExclusive(&startupLock);
+			const bool stop = scriptStarted || attempts >= 600;
+			if (!stop)
+			{
+				++attempts;
+				if (Change(site, true)) owned = site;
+			}
+			const bool done = stop || owned || attempts >= 600;
+			ReleaseSRWLockExclusive(&startupLock);
+			if (done) break;
+			Sleep(1000);
+		}
+		FreeLibraryAndExitThread(static_cast<HMODULE>(module), 0);
+	}
+
+	static void Start(HMODULE module)
+	{
+		HMODULE hold = nullptr;
+		if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(module), &hold)) return;
+		const HANDLE thread = CreateThread(nullptr, 0, EarlyStart, hold, 0, nullptr);
+		if (thread) CloseHandle(thread);
+		else FreeLibrary(hold);
+	}
+
+	static void Configure(const string &path)
+	{
+		BYTE *site = Resolve(path);
+		AcquireSRWLockExclusive(&startupLock);
+		if (scriptStarted || !site) attempts = 0;
+		scriptStarted = true;
+		ReleaseSRWLockExclusive(&startupLock);
+		requested = site;
+		nextCheck = 0;
+		if (!requested) Restore();
+	}
+
+	static void Tick()
+	{
+		if (!requested && !owned) return;
+		const ULONGLONG now = GetTickCount64();
+		if (now < nextCheck) return;
+		nextCheck = now + 1000;
+		if (!requested || NETWORK::NETWORK_IS_SESSION_ACTIVE() || NETWORK::NETWORK_IS_GAME_IN_PROGRESS())
+		{
+			Restore();
+			return;
+		}
+		if (owned) return;
+		if (attempts < 600)
+		{
+			++attempts;
+			if (Change(requested, true)) owned = requested;
+		}
+		if (!owned && attempts >= 600) requested = nullptr;
+	}
+}
+
 static void LoadConfig()
 {
 	string iniPath = GetIniPath();
+	NoAutosaveAlert::Configure(iniPath);
+	AcquireSRWLockExclusive(&WorldMarkers::markerLock);
+	WorldMarkers::Reset();
+	ReleaseSRWLockExclusive(&WorldMarkers::markerLock);
+	RamHerbs::Configure(iniPath);
 	Satchel_LoadConfig(iniPath);
 	g_gunsmithUnlocker = GetPrivateProfileIntA("Config", "Gunsmith_Unlocker", 0, iniPath.c_str()) == 1;
 	g_tailorUnlocker = GetPrivateProfileIntA("Config", "Tailor_Unlocker", 0, iniPath.c_str()) == 1;
+	g_functionalBandana = GetPrivateProfileIntA("Config", "Functional_Bandana", 0, iniPath.c_str()) == 1;
 	g_horseMangyBackup = GetPrivateProfileIntA("Config", "Horse_Mangy_Backup", 0, iniPath.c_str()) == 1;
 	g_stableUnlocker = GetPrivateProfileIntA("Config", "Stable_Unlocker", 0, iniPath.c_str()) == 1;
 	g_horseRaces = GetPrivateProfileIntA("Config", "Random_Encounters|Horse_Races", 0, iniPath.c_str()) == 1;
@@ -1789,6 +1971,7 @@ static void LoadConfig()
 	g_stables.clear();
 	g_startSpawns.clear();
 	g_markers.clear();
+	g_markerToggle = 0;
 
 	ifstream file(iniPath);
 	if (!file.is_open()) return;
@@ -2185,16 +2368,20 @@ static void LoadConfig()
 				continue;
 			}
 
-			size_t eq2 = rest.find('=');
-			if (eq2 == string::npos) continue;
-			string spriteStr = Trim(rest.substr(0, eq2));
-			string coordStr = Trim(rest.substr(eq2 + 1));
-
+			const size_t eq2 = rest.find('=');
+			const string spriteStr = Trim(rest.substr(0, eq2));
+			const string coordStr = eq2 == string::npos ? string() : Trim(rest.substr(eq2 + 1));
 			MarkerEntry marker;
 			marker.name = name;
-			marker.x = 0; marker.y = 0; marker.z = 0;
 			marker.sprite = atoi(spriteStr.c_str());
-
+			const size_t separator = spriteStr.find_first_of(">|");
+			if (separator != string::npos && name.find("CMPNDM_LEGENDARY_") == 0)
+			{
+				const string second = Trim(spriteStr.substr(separator + 1));
+				char *end = nullptr;
+				const long sprite = strtol(second.c_str(), &end, 10);
+				if (sprite && end && !*end) marker.animalSprite = static_cast<int>(sprite);
+			}
 			{
 				stringstream ss(coordStr);
 				string field;
@@ -2211,7 +2398,7 @@ static void LoadConfig()
 				}
 			}
 
-			g_markers.push_back(marker);
+			if (WorldMarkers::Parse(marker, !coordStr.empty())) g_markers.push_back(marker);
 			continue;
 		}
 
@@ -2223,6 +2410,7 @@ static void LoadConfig()
 	}
 
 	file.close();
+	if (g_markerToggle) WorldMarkers::AddHunts();
 }
 
 void DrawText(float x, float y, char *str);
@@ -2986,76 +3174,210 @@ static MenuBase *CreateHorseMenu(MenuController *controller, int stableIdx)
 	return menu;
 }
 
-static void ClearMarkerBlips()
+namespace RamHerbs
 {
-	for (size_t i = 0; i < g_markerBlips.size(); i++)
+	struct Site { int16_t x, y; };
+	struct Record
 	{
-		if (RADAR::DOES_BLIP_EXIST(g_markerBlips[i]))
-		{
-			Blip b = g_markerBlips[i];
-			RADAR::REMOVE_BLIP(&b);
-		}
+		uint64_t type, xy, lastPick, flags, slots, plants[4];
+	};
+	static_assert(sizeof(Record) == 9 * sizeof(uint64_t), "Herb record");
+	static struct
+	{
+		uint64_t size;
+		Record records[500];
+	} herbs;
+
+	struct Pin
+	{
+		int key, kind;
+		float x, y;
+		Blip blip = 0;
+	};
+
+	static constexpr uint32_t types[] = { 27, 12, 41 };
+	static const Hash colors[] = {
+		Joaat("BLIP_MODIFIER_MP_COLOR_11"),
+		Joaat("BLIP_MODIFIER_MP_COLOR_20"),
+		Joaat("BLIP_MODIFIER_MP_COLOR_8")
+	};
+	static string names[3];
+	static vector<Pin> active, wanted;
+	static volatile LONG enabled = 0;
+	static ULONGLONG nextUpdate = 0;
+	static size_t cursor = 0;
+
+	static void Remove(Pin &pin)
+	{
+		if (pin.blip && RADAR::DOES_BLIP_EXIST(pin.blip))
+			RADAR::REMOVE_BLIP(&pin.blip);
+		pin.blip = 0;
 	}
-	g_markerBlips.clear();
-}
 
-static void CreateMarkerBlips()
-{
-	ClearMarkerBlips();
-	if (g_markers.empty()) return;
-
-	TEXTURE::REQUEST_STREAMED_TEXTURE_DICT("blips", FALSE);
-	TEXTURE::REQUEST_STREAMED_TEXTURE_DICT("blips_mp", FALSE);
-
-	for (int w = 0; w < 50; w++)
+	static void Clear()
 	{
-		if (TEXTURE::HAS_STREAMED_TEXTURE_DICT_LOADED("blips") &&
-			TEXTURE::HAS_STREAMED_TEXTURE_DICT_LOADED("blips_mp"))
-			break;
-		WAIT(0);
+		for (auto &pin : active) Remove(pin);
+		active.clear();
+		cursor = 0;
+		nextUpdate = 0;
 	}
 
-	Hash blipStyleHash = 0x63351D54;
-
-	for (size_t i = 0; i < g_markers.size(); i++)
+	static void Configure(const string &path)
 	{
-		auto &m = g_markers[i];
-		Blip blip = invoke<Blip>(0x554D9D53F696D002, blipStyleHash, m.x, m.y, m.z);
-		if (blip != 0)
+		InterlockedExchange(&enabled, 0);
+		Clear();
+		char value[8] = {};
+		if (GetPrivateProfileStringA("Config", "Talismans_Trinkets", "", value, sizeof(value), path.c_str()) == 1 &&
+			value[0] == '1')
+			InterlockedExchange(&enabled, 1);
+	}
+
+	static int Kind(const Record &r)
+	{
+		for (int k = 0; k < 3; ++k)
+			if (static_cast<uint32_t>(r.type) == types[k]) return k;
+		return -1;
+	}
+
+	static Site Center(const Record &r)
+	{
+		const uint32_t p = static_cast<uint32_t>(r.xy);
+		int x = p & 0x7FFF, y = (p >> 15) & 0x7FFF;
+		return {static_cast<int16_t>((p & 0x40000000u) ? x : -x),
+			static_cast<int16_t>((p & 0x80000000u) ? y : -y)};
+	}
+
+	static bool Available(uint64_t plant)
+	{
+		return (plant & 0x40001000u) == 0x40000000u;
+	}
+
+	static float Distance2(const Site &site, float x, float y)
+	{
+		const float dx = site.x - x, dy = site.y - y;
+		return dx * dx + dy * dy;
+	}
+
+	static bool ReadHerbs()
+	{
+		constexpr int table = 27573;
+		const auto begin = reinterpret_cast<uintptr_t>(getGlobalPtr(table));
+		if (!begin || reinterpret_cast<uintptr_t>(getGlobalPtr(table + 4500)) != begin + sizeof(herbs) - sizeof(uint64_t))
+			return false;
+		return Satchel_Read(begin, herbs) && static_cast<uint32_t>(herbs.size) == _countof(herbs.records);
+	}
+
+	static void Refresh(const Vector3 &pos)
+	{
+		static int index[_countof(herbs.records) * 4];
+		for (size_t i = 0; i < active.size(); ++i) index[active[i].key] = static_cast<int>(i + 1);
+		wanted.clear();
+		for (int i = 0; i < static_cast<int>(_countof(herbs.records)); ++i)
 		{
-			RADAR::SET_BLIP_SCALE(blip, 0.8f);
-
-			int spriteId = m.sprite;
-			if (spriteId == 0) spriteId = 960467426;
-			RADAR::SET_BLIP_SPRITE(blip, spriteId, TRUE);
-
-			if (!m.name.empty())
+			const Record &r = herbs.records[i];
+			const int kind = Kind(r);
+			if (kind < 0 || static_cast<uint32_t>(r.slots) != 4) continue;
+			const Site center = Center(r);
+			if ((!center.x && !center.y) || center.x < -7168 || center.x > 5120 ||
+				center.y < -5632 || center.y > 4096) continue;
+			float distance2 = Distance2(center, pos.x, pos.y);
+			if (distance2 > 90.0f * 90.0f) continue;
+			float ground = 0.0f;
+			if (GAMEPLAY::GET_GROUND_Z_FOR_3D_COORD(center.x, center.y, pos.z + 100.0f, &ground, FALSE))
 			{
-				Any *namePtr = reinterpret_cast<Any*>(const_cast<char*>(m.name.c_str()));
-				RADAR::_0x9CB1A1623062F402(blip, namePtr);
+				const float dz = ground - pos.z;
+				distance2 += dz * dz;
+				if (distance2 > 90.0f * 90.0f) continue;
 			}
-			g_markerBlips.push_back(blip);
+			for (int p = 0; p < 4; ++p)
+			{
+				const uint32_t bits = static_cast<uint32_t>(r.plants[p]);
+				if (!Available(bits)) continue;
+				const int key = i * 4 + p;
+				const float radius = static_cast<float>((bits >> 9) & 7);
+				const float angle = static_cast<float>(bits & 511) * 0.01745329252f;
+				const float x = center.x + radius * std::cos(angle), y = center.y + radius * std::sin(angle);
+				Pin pin = {key, kind, x, y};
+				if (index[key])
+				{
+					auto &old = active[index[key] - 1];
+					if (old.kind == kind && old.x == x && old.y == y)
+					{
+						if (old.blip && RADAR::DOES_BLIP_EXIST(old.blip)) pin.blip = old.blip;
+						old.blip = 0;
+						wanted.push_back(pin);
+						continue;
+					}
+				}
+				if (distance2 < 70.0f * 70.0f) wanted.push_back(pin);
+			}
+		}
+		for (auto &old : active)
+		{
+			index[old.key] = 0;
+			Remove(old);
+		}
+		active.swap(wanted);
+		cursor = 0;
+	}
+
+	static void Draw()
+	{
+		int budget = 18;
+		while (cursor < active.size() && budget > 0)
+		{
+			Pin &pin = active[cursor++];
+			if (pin.blip) continue;
+			--budget;
+			const Blip b = invoke<Blip>(0x554D9D53F696D002ull, 0xE27F3ACCu, pin.x, pin.y, 0.0f);
+			if (!b || !RADAR::DOES_BLIP_EXIST(b))
+			{
+				cursor = active.size();
+				break;
+			}
+			pin.blip = b;
+			if (!g_markersVisible) PositionMarker(b, pin.x, pin.y, 0.0f);
+			RADAR::SET_BLIP_SPRITE(b, static_cast<int>(0xD7BA5EA3u), TRUE);
+			invoke<BOOL>(0x662D364ABF16DE2Full, b, colors[pin.kind]);
+			invoke<BOOL>(0x662D364ABF16DE2Full, b, Joaat("BLIP_MODIFIER_RADAR_EDGE_NEVER"));
+			RADAR::SET_BLIP_SCALE(b, 0.54f);
+			RADAR::_0x9CB1A1623062F402(b, reinterpret_cast<Any *>(const_cast<char *>(names[pin.kind].c_str())));
 		}
 	}
-}
 
-static void SetMarkerBlipsVisible(bool visible)
-{
-	for (size_t i = 0; i < g_markerBlips.size() && i < g_markers.size(); i++)
+	static void Tick()
 	{
-		if (!RADAR::DOES_BLIP_EXIST(g_markerBlips[i])) continue;
-		if (visible)
-			RADAR::SET_BLIP_COORDS(g_markerBlips[i], g_markers[i].x, g_markers[i].y, g_markers[i].z);
-		else
-			RADAR::SET_BLIP_COORDS(g_markerBlips[i], -9999.0f, -9999.0f, 0.0f);
+		if (!enabled) return;
+		if (!g_markersReady)
+		{
+			if (!active.empty()) Clear();
+			return;
+		}
+		const ULONGLONG now = GetTickCount64();
+		if (now >= nextUpdate)
+		{
+			const Ped ped = PLAYER::PLAYER_PED_ID();
+			if (NETWORK::NETWORK_IS_SESSION_ACTIVE() || NETWORK::NETWORK_IS_GAME_IN_PROGRESS() ||
+				DLC2::GET_IS_LOADING_SCREEN_ACTIVE() || !ENTITY::DOES_ENTITY_EXIST(ped) ||
+				ITEMS::_0x13D234A2A3F66E63(ped) != kSatchelStoryInventory || ITEMS::_0x7C7E4AB748EA3B07() ||
+				invoke<int>(0xE787F05DFC977BDEull, kSatchelStoryInventory, 0x6C44BAEBu, FALSE) <= 0 ||
+				!ReadHerbs())
+			{
+				Clear();
+				nextUpdate = now + 1000;
+				return;
+			}
+			if (names[0].empty())
+			{
+				names[0] = LocalizedMenuTitle("CONSUMABLE_HERB_OREGANO", "Oregano");
+				names[1] = LocalizedMenuTitle("CONSUMABLE_HERB_CREEPING_THYME", "Creeping Thyme");
+				names[2] = LocalizedMenuTitle("CONSUMABLE_HERB_WILD_MINT", "Wild Mint");
+			}
+			Refresh(ENTITY::GET_ENTITY_COORDS(ped, TRUE, TRUE));
+			nextUpdate = now + (g_markersVisible ? 350 : 700);
+		}
+		Draw();
 	}
-}
-
-void ProcessMarkerToggle()
-{
-	if (!g_markersCreated) return;
-	g_markersVisible = !g_markersVisible;
-	SetMarkerBlipsVisible(g_markersVisible);
 }
 
 struct CheatProximity
@@ -3222,6 +3544,8 @@ void main()
 	bool prevFreeRoam = (g_clear_All_Bounties_and_Lockdown_Areas != 0);
 	if (prevFreeRoam)
 		SniperHook_Initialize();
+	else
+		SniperHook_Shutdown();
 
 	auto menuController = new MenuController();
 	CheatProximity bankProximity, outfitProximity;
@@ -3238,7 +3562,6 @@ void main()
 				g_activeStableIndex = -1;
 
 				ClearSpawnedPeds();
-				ClearMarkerBlips();
 
 				LoadConfig();
 				bankProximity = {};
@@ -3246,8 +3569,6 @@ void main()
 
 				g_menuWidthCalculated = false;
 				g_spawnsDone = false;
-				g_markersCreated = false;
-				g_markersVisible = false;
 
 				bool curFreeRoam = (g_clear_All_Bounties_and_Lockdown_Areas != 0);
 				if (curFreeRoam && !prevFreeRoam)
@@ -3259,6 +3580,7 @@ void main()
 			refreshHeld = refreshDown;
 		}
 
+		NoAutosaveAlert::Tick();
 		MangyBackup::Tick();
 
 		if (!g_bankPhrases.empty())
@@ -3509,21 +3831,7 @@ void main()
 			}
 		}
 
-		{
-			if (worldReady && !g_markersCreated && !g_markers.empty())
-			{
-				CreateMarkerBlips();
-				g_markersCreated = true;
-				g_markersVisible = false;
-				SetMarkerBlipsVisible(false);
-			}
-			if (!worldReady)
-			{
-				ClearMarkerBlips();
-				g_markersCreated = false;
-				g_markersVisible = false;
-			}
-		}
+		WorldMarkers::Tick();
 
 		if (!g_spawnedPeds.empty())
 		{
@@ -3667,7 +3975,9 @@ void main()
 
 		{
 			Ped playerPed = PLAYER::PLAYER_PED_ID();
-			if (ENTITY::DOES_ENTITY_EXIST(playerPed))
+			const bool havePlayer = ENTITY::DOES_ENTITY_EXIST(playerPed) != FALSE;
+			FunctionalBandana::Tick(havePlayer ? playerPed : 0);
+			if (havePlayer)
 			{
 				Ped mount = PED::GET_MOUNT(playerPed);
 				if (mount != 0 && ENTITY::DOES_ENTITY_EXIST(mount) && !ENTITY::IS_ENTITY_DEAD(mount))
@@ -4584,10 +4894,11 @@ static bool HookInstall(NativeHook* hook, uintptr_t target, uintptr_t detour)
 {
 	if (!hook || !target || !detour)
 		return false;
+	if (hook->active)
+		return hook->target == target && hook->detour == detour;
 
 	hook->target = target;
 	hook->detour = detour;
-	hook->active = false;
 	hook->originalProtect = 0;
 
 	memcpy(hook->originalBytes, (void*)target, HOOK_SIZE);
@@ -4706,6 +5017,9 @@ static GetNativeHandlerFn ResolveNativeHandlerLookup()
 
 static bool SniperHook_Initialize()
 {
+	if (g_shootHook.active && g_angledAreaHook.active)
+		return true;
+
 	g_GetNativeHandler = ResolveNativeHandlerLookup();
 	if (!g_GetNativeHandler)
 		return false;
@@ -7443,9 +7757,10 @@ static string MountedHorseCoat(const HorseName &horse, const string &variant)
 static void ShowMountedHorseOnReveal(DWORD now)
 {
 	static const Hash reveal = Joaat("INPUT_REVEAL_HUD");
+	static constexpr DWORD durationMs = 4000;
 	static DWORD lastShown = 0;
 	if (!CONTROLS::IS_CONTROL_JUST_PRESSED(0, (int)reveal) ||
-		(lastShown && now - lastShown < 3000) || !PLAYER::IS_PLAYER_CONTROL_ON(PLAYER::PLAYER_ID())) return;
+		(lastShown && now - lastShown < durationMs) || !PLAYER::IS_PLAYER_CONTROL_ON(PLAYER::PLAYER_ID())) return;
 	const Ped rider = PLAYER::PLAYER_PED_ID();
 	if (!ENTITY::DOES_ENTITY_EXIST(rider) || !PED::IS_PED_ON_MOUNT(rider)) return;
 	const Ped mount = PED::GET_MOUNT(rider);
@@ -7465,7 +7780,7 @@ static void ShowMountedHorseOnReveal(DWORD now)
 
 	uint64_t options[13] = {};
 	uint64_t message[8] = {};
-	options[0] = 3000;
+	options[0] = durationMs;
 	message[1] = reinterpret_cast<uintptr_t>(breed.c_str());
 	message[2] = reinterpret_cast<uintptr_t>(coat.c_str());
 	message[4] = Joaat("ITEMTYPE_TEXTURES");
@@ -7592,6 +7907,427 @@ static void UpdateApocalypseStableStats(bool inStable)
 			applied[stat][field] = values[field];
 		}
 		showingBonus[stat] = eligible;
+	}
+}
+
+namespace FunctionalBandana
+{
+	constexpr Hash item = joaat_hash("KIT_BANDANA");
+	constexpr Hash raised = joaat_hash("MASK_UP");
+	constexpr Hash lowered = joaat_hash("BASE");
+
+	enum class Hand { None, Right, Left, Both, Context };
+
+	static Hand ConsumptionHand(Hash action)
+	{
+		switch (action)
+		{
+		case joaat_hash("DRINK_BOTTLE_CYLINDER_D1-55_H18_NECK_A8_B1-8_QUICK_LEFT_HAND"):
+		case joaat_hash("DRINK_BOTTLE_OVAL_L5-5W9-5H10_NECK_A6_B2-5_QUICK_LEFT_HAND"):
+		case joaat_hash("DRINK_BOTTLE_OVAL_L6-5W12H9-5_NECK_A12-5_B4_QUICK_LEFT_HAND"):
+		case joaat_hash("DRINK_BOTTLE_RECTANGLE_L4-8_W9-5_H13_NECK_A12-5_B2-8_QUICK_LEFT_HAND"):
+		case joaat_hash("EAT_CANNED_FOOD_CYLINDER@D8-2_H10-5_QUICK_LEFT"):
+		case joaat_hash("EAT_MULTI_BITE_FOOD_PINCH_ROD_D2-5_H19_CARROT_QUICK_BITES_LEFT_HAND"):
+		case joaat_hash("EAT_MULTI_BITE_FOOD_SPHERE_D8-2_FRUIT_QUICK_BITES_LEFT_HAND"):
+		case joaat_hash("EAT_MULTI_BITE_FOOD_SPHERE_D8-2_SANDWICH_QUICK_LEFT_HAND"):
+		case joaat_hash("EAT_MULTI_BITE_FOOD_WEDGE_A4-2_B0-75_W8_H9-4_CHEESE_QUICK_BITES_LEFT_HAND"):
+		case joaat_hash("QUICK_SMOKE_CIGARETTE_LEFT_HAND"):
+		case joaat_hash("QUICK_SMOKE_CIGAR_LEFT_HAND"):
+		case joaat_hash("USE_HANDFULL_SATCHEL_LEFT_HAND_QUICK"):
+		case joaat_hash("USE_LARGE_BOTTLE_COMBAT_BOTTLE_OVAL_L5-5W9-5H10_NECK_A6_B2-5_LEFT_HAND"):
+		case joaat_hash("USE_LARGE_BOTTLE_COMBAT_BOTTLE_OVAL_L6-5W12H9-5_NECK_A12-5_B4_LEFT_HAND"):
+		case joaat_hash("USE_LARGE_BOTTLE_COMBAT_LEFT_HAND"):
+		case joaat_hash("USE_LARGE_BOTTLE_QUICK_LEFT_HAND"):
+		case joaat_hash("USE_TONIC_POTENT_SATCHEL_LEFT_HAND_QUICK"):
+		case joaat_hash("USE_TONIC_SATCHEL_LEFT_HAND_QUICK"):
+			return Hand::Left;
+		case joaat_hash("DRINK_BOTTLE_CYLINDER_D1-55_H18_NECK_A8_B1-8_QUICK_RIFLE"):
+		case joaat_hash("DRINK_BOTTLE_OVAL_L5-5W9-5H10_NECK_A6_B2-5_QUICK_RIFLE"):
+		case joaat_hash("DRINK_BOTTLE_OVAL_L6-5W12H9-5_NECK_A12-5_B4_QUICK_RIFLE"):
+		case joaat_hash("DRINK_BOTTLE_RECTANGLE_L4-8_W9-5_H13_NECK_A12-5_B2-8_QUICK_RIFLE"):
+		case joaat_hash("EAT_CANNED_FOOD_CYLINDER@D8-2_H10-5_QUICK_LEFT_RIFLE"):
+		case joaat_hash("EAT_MULTI_BITE_FOOD_PINCH_ROD_D2-5_H19_CARROT_QUICK_BITES_LEFT_HAND_RIFLE"):
+		case joaat_hash("EAT_MULTI_BITE_FOOD_SPHERE_D8-2_FRUIT_QUICK_BITES_LEFT_HAND_RIFLE"):
+		case joaat_hash("EAT_MULTI_BITE_FOOD_SPHERE_D8-2_SANDWICH_QUICK_LEFT_HAND_RIFLE"):
+		case joaat_hash("EAT_MULTI_BITE_FOOD_WEDGE_A4-2_B0-75_W8_H9-4_CHEESE_QUICK_BITES_LEFT_HAND_RIFLE"):
+		case joaat_hash("QUICK_SMOKE_CIGARETTE_RIFLE"):
+		case joaat_hash("QUICK_SMOKE_CIGAR_RIFLE"):
+		case joaat_hash("USE_HANDFULL_SATCHEL_RIFLE_QUICK"):
+		case joaat_hash("USE_LARGE_BOTTLE_COMBAT_BOTTLE_OVAL_L5-5W9-5H10_NECK_A6_B2-5_RIFLE"):
+		case joaat_hash("USE_LARGE_BOTTLE_COMBAT_BOTTLE_OVAL_L6-5W12H9-5_NECK_A12-5_B4_RIFLE"):
+		case joaat_hash("USE_LARGE_BOTTLE_COMBAT_RIFLE"):
+		case joaat_hash("USE_LARGE_BOTTLE_QUICK_RIFLE"):
+		case joaat_hash("USE_TONIC_POTENT_SATCHEL_RIFLE_QUICK"):
+		case joaat_hash("USE_TONIC_SATCHEL_RIFLE_QUICK"):
+			return Hand::Both;
+		case joaat_hash("DRINK_BOTTLE_CYLINDER_D1-55_H18_NECK_A8_B1-8_QUICK_RIGHT_HAND"):
+		case joaat_hash("DRINK_BOTTLE_OVAL_L5-5W9-5H10_NECK_A6_B2-5_QUICK_RIGHT_HAND"):
+		case joaat_hash("DRINK_BOTTLE_OVAL_L6-5W12H9-5_NECK_A12-5_B4_QUICK_RIGHT_HAND"):
+		case joaat_hash("DRINK_BOTTLE_RECTANGLE_L4-8_W9-5_H13_NECK_A12-5_B2-8_QUICK_RIGHT_HAND"):
+		case joaat_hash("EAT_CANNED_FOOD_CYLINDER@D8-2_H10-5_QUICK_RIGHT"):
+		case joaat_hash("EAT_MULTI_BITE_FOOD_PINCH_ROD_D2-5_H19_CARROT_QUICK_BITES_RIGHT_HAND"):
+		case joaat_hash("EAT_MULTI_BITE_FOOD_SPHERE_D8-2_FRUIT_QUICK_BITES_RIGHT_HAND"):
+		case joaat_hash("EAT_MULTI_BITE_FOOD_SPHERE_D8-2_SANDWICH_QUICK_RIGHT_HAND"):
+		case joaat_hash("EAT_MULTI_BITE_FOOD_WEDGE_A4-2_B0-75_W8_H9-4_CHEESE_QUICK_BITES_RIGHT_HAND"):
+		case joaat_hash("QUICK_SMOKE_CIGARETTE_RIGHT_HAND"):
+		case joaat_hash("QUICK_SMOKE_CIGAR_RIGHT_HAND"):
+		case joaat_hash("USE_HANDFULL_SATCHEL_UNARMED_QUICK"):
+		case joaat_hash("USE_LARGE_BOTTLE_COMBAT_BOTTLE_OVAL_L5-5W9-5H10_NECK_A6_B2-5_RIGHT_HAND"):
+		case joaat_hash("USE_LARGE_BOTTLE_COMBAT_BOTTLE_OVAL_L6-5W12H9-5_NECK_A12-5_B4_RIGHT_HAND"):
+		case joaat_hash("USE_LARGE_BOTTLE_COMBAT_RIGHT_HAND"):
+		case joaat_hash("USE_LARGE_BOTTLE_QUICK_RIGHT_HAND"):
+		case joaat_hash("USE_TONIC_POTENT_SATCHEL_UNARMED_QUICK"):
+		case joaat_hash("USE_TONIC_SATCHEL_UNARMED_QUICK"):
+			return Hand::Right;
+		case joaat_hash("DRINK_BOTTLE@BOTTLE_CYLINDER_D1-3_H30-5_NECK_A13_B2-5_CHUG_A"):
+		case joaat_hash("DRINK_BOTTLE@BOTTLE_CYLINDER_D1-3_H30-5_NECK_A13_B2-5_CHUG_B"):
+		case joaat_hash("DRINK_BOTTLE@BOTTLE_CYLINDER_D1-3_H30-5_NECK_A13_B2-5_CHUG_C"):
+		case joaat_hash("DRINK_BOTTLE@BOTTLE_CYLINDER_D1-3_H30-5_NECK_A13_B2-5_CHUG_TRANS"):
+		case joaat_hash("DRINK_BOTTLE@BOTTLE_CYLINDER_D1-3_H30-5_NECK_A13_B2-5_TABLE_CHUG_A"):
+		case joaat_hash("DRINK_BOTTLE@BOTTLE_CYLINDER_D1-3_H30-5_NECK_A13_B2-5_TABLE_CHUG_TRANS"):
+		case joaat_hash("DRINK_BOTTLE@BOTTLE_CYLINDER_D1-55_H18_NECK_A8_B1-8_CHUG_A"):
+		case joaat_hash("DRINK_BOTTLE@BOTTLE_CYLINDER_D1-55_H18_NECK_A8_B1-8_CHUG_B"):
+		case joaat_hash("DRINK_BOTTLE@BOTTLE_CYLINDER_D1-55_H18_NECK_A8_B1-8_CHUG_C"):
+		case joaat_hash("DRINK_BOTTLE@BOTTLE_CYLINDER_D1-55_H18_NECK_A8_B1-8_CHUG_TRANS"):
+		case joaat_hash("DRINK_BOTTLE@BOTTLE_CYLINDER_D1-55_H18_NECK_A8_B1-8_TABLE_CHUG_A"):
+		case joaat_hash("DRINK_BOTTLE@BOTTLE_CYLINDER_D1-55_H18_NECK_A8_B1-8_TABLE_CHUG_TRANS"):
+		case joaat_hash("DRINK_CHAMPAGNE_DRINK"):
+		case joaat_hash("DRINK_COFFEE_DRINK"):
+		case joaat_hash("EAT_STEW_BOWL_CHAIR_EAT_FINISH_DISCARD"):
+		case joaat_hash("EAT_STEW_BOWL_CHAIR_EAT_FINISH_DISCARD_AUTO"):
+		case joaat_hash("EAT_STEW_BOWL_CHAIR_EAT_TRANS"):
+		case joaat_hash("EAT_STEW_BOWL_EAT_FINISH_DISCARD"):
+		case joaat_hash("EAT_STEW_BOWL_EAT_FINISH_DISCARD_AUTO"):
+		case joaat_hash("EAT_STEW_BOWL_EAT_TRANS"):
+		case joaat_hash("EAT_STEW_BOWL_TABLE_EAT_FINISH_HOLD"):
+		case joaat_hash("EAT_STEW_BOWL_TABLE_EAT_TRANS"):
+			return Hand::Context;
+		default:
+			return Hand::None;
+		}
+	}
+
+	static Hash Gesture(Hand hand, bool up)
+	{
+		switch (hand)
+		{
+		case Hand::Right:
+			return up ? joaat_hash("BANDANA_ON_RIGHT_HAND") : joaat_hash("BANDANA_OFF_RIGHT_HAND");
+		case Hand::Left:
+			return up ? joaat_hash("BANDANA_ON_LEFT_HAND") : joaat_hash("BANDANA_OFF_LEFT_HAND");
+		case Hand::Both:
+			return up ? joaat_hash("BANDANA_ON_LEFT_HAND_RIFLE") : joaat_hash("BANDANA_OFF_LEFT_HAND_RIFLE");
+		default:
+			return 0;
+		}
+	}
+
+	enum class Phase { Skip, Identifying, Lowering, Releasing, Consuming, Raising, Checking };
+
+	static struct
+	{
+		Ped owner;
+		Hash model;
+		int bandanaIndex;
+		Hash held;
+		Hash original;
+		Hash gesture;
+		Entity prop;
+		Hash propModel;
+		bool hidden;
+		Phase phase;
+		DWORD lastUse;
+		DWORD started;
+		DWORD liftAt;
+		bool consumed;
+		bool retried;
+	} use = {};
+
+	static Hash PositionAt(Ped ped, int index)
+	{
+		Any status[2] = {}, state[2] = {};
+		if (PED::_0x77BA37622E22023B(ped, index, FALSE, status, state) != item) return 0;
+		return state[0] ? state[0] : lowered;
+	}
+
+	static Hash Position(Ped ped)
+	{
+		const int count = (int)PED::_0x90403E8107B60E81(ped);
+		if (count <= 0 || count >= 100) return 0;
+		if (use.bandanaIndex >= count) use.bandanaIndex = 0;
+		if (Hash position = PositionAt(ped, use.bandanaIndex)) return position;
+		for (int i = 0; i < count; ++i)
+		{
+			if (i == use.bandanaIndex) continue;
+			if (Hash position = PositionAt(ped, i))
+			{
+				use.bandanaIndex = i;
+				return position;
+			}
+		}
+		return 0;
+	}
+
+	static void RememberProp(Ped ped)
+	{
+		Entity prop = (Entity)AI::_0x05A0100EA714DB68(ped, joaat_hash("PRIMARYITEM"));
+		if (!prop) prop = (Entity)AI::_0x05A0100EA714DB68(ped, 0);
+		if (!prop || !ENTITY::DOES_ENTITY_EXIST(prop) || ENTITY::GET_ENTITY_TYPE(prop) != 3 ||
+			!ENTITY::IS_ENTITY_ATTACHED_TO_ENTITY(prop, ped)) return;
+		use.prop = prop;
+		use.propModel = ENTITY::GET_ENTITY_MODEL(prop);
+	}
+
+	static bool SameProp()
+	{
+		return use.prop && ENTITY::DOES_ENTITY_EXIST(use.prop) && ENTITY::GET_ENTITY_MODEL(use.prop) == use.propModel;
+	}
+
+	static void ReleaseProp()
+	{
+		if (use.hidden && SameProp() && !ENTITY::IS_ENTITY_VISIBLE(use.prop))
+			ENTITY::SET_ENTITY_VISIBLE(use.prop, TRUE);
+		use.prop = 0;
+		use.hidden = false;
+	}
+
+	static void Reset()
+	{
+		ReleaseProp();
+		use = {};
+	}
+
+	static bool StillWorn(Hash position)
+	{
+		if (position) return true;
+		constexpr int neckwear = 1946054 + 1497 + 2 + 12 * 3;
+		uint32_t equipped = 0, state = 0;
+		return RdG(neckwear, equipped) && equipped == item &&
+			RdG(neckwear + 1, state) && state == raised;
+	}
+
+	static void SetPosition(Ped ped, Hash position, bool animate = false)
+	{
+		if (position == raised && !animate)
+			PED::_0xD3A7B003ED343FD9(ped, item, FALSE, FALSE, FALSE);
+		PED::_0x66B957AAC2EAAEAB(ped, item, position, 0, FALSE, 1);
+		PED::_0xAAB86462966168CE(ped, FALSE);
+		PED::_0xCC8CA3E88256E58F(ped, FALSE, TRUE, TRUE, TRUE, FALSE);
+		if (animate) PED::_0x2208438012482A1A(ped, FALSE, FALSE);
+	}
+
+	static bool Ready(Ped ped)
+	{
+		return PED::_0xA0BC8FAED8CFEB3C(ped) && !PED::IS_PED_RAGDOLL(ped) && !PED::IS_PED_FALLING(ped);
+	}
+
+	static void Restore(Ped ped, DWORD now, bool animate = false)
+	{
+		const Hash position = Position(ped);
+		if (!StillWorn(position)) { Reset(); return; }
+		if (position != raised) SetPosition(ped, raised, animate && position == lowered);
+		use.phase = Phase::Checking;
+		use.started = now;
+	}
+
+	static void ChangeState(Ped ped, Hash state, Phase phase, DWORD now)
+	{
+		use.phase = phase;
+		use.started = now;
+		use.gesture = state;
+		AI::_0xB35370D5353995CB(ped, state, 0.25f);
+	}
+
+	static void BeginUse(Ped ped, Hash action, Hash held, Hand hand, DWORD now)
+	{
+		const Hash down = Gesture(hand, false);
+		if (down && !held && use.phase != Phase::Identifying)
+		{
+			use.phase = Phase::Identifying;
+			use.started = now;
+			return;
+		}
+		use.original = action;
+		use.held = held;
+		use.lastUse = now;
+		use.retried = false;
+		use.consumed = false;
+		use.gesture = 0;
+		if (down && held && !PED::IS_PED_USING_ANY_SCENARIO(ped) &&
+			!PED::IS_PED_SWIMMING(ped) && !PED::IS_PED_CLIMBING(ped) &&
+			!ENTITY::HAS_ANIM_EVENT_FIRED(ped, 0x1A602839u))
+			ChangeState(ped, down, Phase::Lowering, now);
+		else
+		{
+			SetPosition(ped, lowered);
+			use.phase = Phase::Consuming;
+		}
+	}
+
+	static void Tick(Ped ped)
+	{
+		if (!g_functionalBandana && !use.owner) return;
+		if (!ped || (use.owner && use.owner != ped))
+		{
+			Reset();
+			return;
+		}
+
+		const bool interacting = AI::_0xEC7E480FF8BD0BED(ped);
+		if (!interacting && !use.owner) return;
+		const Hash action = interacting ? AI::_0x6AA3DCA2C6F5EB6D(ped) : 0;
+		const Hand hand = action ? ConsumptionHand(action) : Hand::None;
+		const bool consuming = hand != Hand::None;
+		if (!consuming && (!use.owner || use.phase == Phase::Skip))
+		{
+			if (use.owner) Reset();
+			return;
+		}
+		if (ENTITY::IS_ENTITY_DEAD(ped) || DLC2::GET_IS_LOADING_SCREEN_ACTIVE() ||
+			NETWORK::NETWORK_IS_SESSION_ACTIVE() ||
+			(use.owner && ENTITY::GET_ENTITY_MODEL(ped) != use.model))
+		{
+			Reset();
+			return;
+		}
+
+		const Hash held = interacting ? AI::_0x804425C4BBD00883(ped) : 0;
+		if (held == item) { Reset(); return; }
+		if (use.owner && use.phase == Phase::Skip) return;
+		if (!use.owner)
+		{
+			if (!Ready(ped)) return;
+			use.owner = ped;
+			use.model = ENTITY::GET_ENTITY_MODEL(ped);
+			if (Position(ped) == raised) BeginUse(ped, action, held, hand, GAMEPLAY::GET_GAME_TIMER());
+			return;
+		}
+
+		const DWORD now = GAMEPLAY::GET_GAME_TIMER();
+		const DWORD elapsed = now - use.started;
+		if (use.phase == Phase::Identifying)
+		{
+			if (!consuming || !g_functionalBandana || !Ready(ped)) { Reset(); return; }
+			if (!held && elapsed < 100) return;
+			if (Position(ped) != raised) { Reset(); return; }
+			BeginUse(ped, action, held, hand, now);
+			return;
+		}
+
+		const bool same = interacting && held == use.held;
+		const bool inGesture = same && use.gesture && action == use.gesture;
+		if (use.prop && inGesture && g_functionalBandana)
+		{
+			if (!use.hidden && SameProp() && ENTITY::IS_ENTITY_ATTACHED_TO_ENTITY(use.prop, ped) &&
+				ENTITY::IS_ENTITY_VISIBLE(use.prop))
+			{
+				ENTITY::SET_ENTITY_VISIBLE(use.prop, FALSE);
+				use.hidden = true;
+			}
+		}
+		else if (use.prop && use.phase == Phase::Checking)
+			ReleaseProp();
+		if (use.phase == Phase::Lowering || use.phase == Phase::Releasing)
+		{
+			if (inGesture)
+			{
+				if (g_functionalBandana && use.phase == Phase::Lowering)
+				{
+					if (elapsed < 970 && !ENTITY::HAS_ANIM_EVENT_FIRED(ped, 0x31016A90u)) return;
+					if (Ready(ped) && Position(ped) == raised)
+					{
+						SetPosition(ped, lowered, true);
+						use.phase = Phase::Releasing;
+						use.started = now;
+						return;
+					}
+				}
+				if (g_functionalBandana && use.phase == Phase::Releasing && elapsed < 170) return;
+				AI::_0xB35370D5353995CB(ped, use.original, 0.25f);
+				if (use.phase == Phase::Lowering) { use.phase = Phase::Skip; return; }
+				use.phase = Phase::Consuming;
+				use.lastUse = now;
+				return;
+			}
+			if (use.phase == Phase::Lowering)
+			{
+				if (same && !action && elapsed < 350) return;
+				if (!consuming || !Ready(ped) || !g_functionalBandana) { Reset(); return; }
+				if (same && action == use.original && elapsed < 350 &&
+					!ENTITY::HAS_ANIM_EVENT_FIRED(ped, 0x1A602839u)) return;
+				if (Position(ped) != raised) { Reset(); return; }
+				SetPosition(ped, lowered);
+			}
+			use.phase = Phase::Consuming;
+			use.lastUse = now;
+		}
+		if (use.phase == Phase::Raising)
+		{
+			if (inGesture && g_functionalBandana)
+			{
+				if (elapsed < 850)
+				{
+					if (!use.liftAt)
+					{
+						if (!ENTITY::HAS_ANIM_EVENT_FIRED(ped, 0x31016A90u)) return;
+						use.liftAt = elapsed + 90;
+					}
+					if (elapsed < use.liftAt) return;
+				}
+				if (Ready(ped)) { Restore(ped, now, true); return; }
+			}
+			if (same && (action == use.original || !action) && elapsed < 350 && g_functionalBandana) return;
+			ReleaseProp();
+			use.gesture = 0;
+			use.phase = Phase::Consuming;
+		}
+		if (use.phase == Phase::Checking)
+		{
+			if (consuming && g_functionalBandana)
+			{
+				if (!Ready(ped)) return;
+				if (Position(ped) == raised) BeginUse(ped, action, held, hand, now);
+				else use.phase = Phase::Consuming;
+				return;
+			}
+			if (elapsed < 350 || (inGesture && elapsed < 1600)) return;
+			const Hash position = !use.retried && Ready(ped) ? Position(ped) : raised;
+			if (position != raised && StillWorn(position))
+			{
+				SetPosition(ped, raised);
+				use.retried = true;
+				use.started = now;
+				return;
+			}
+			Reset();
+			return;
+		}
+		if (consuming && g_functionalBandana)
+		{
+			use.lastUse = now;
+			if (!same || action != use.original)
+			{
+				use.original = action;
+				use.held = held;
+				use.consumed = false;
+				use.gesture = 0;
+			}
+			if (use.gesture)
+			{
+				if (!use.consumed && ENTITY::HAS_ANIM_EVENT_FIRED(ped, 0x1A602839u)) use.consumed = true;
+				if (use.consumed && ENTITY::HAS_ANIM_EVENT_FIRED(ped, 0x067196C6u) && Ready(ped) && StillWorn(Position(ped)))
+				{
+					RememberProp(ped);
+					use.liftAt = 0;
+					ChangeState(ped, Gesture(hand, true), Phase::Raising, now);
+				}
+			}
+			return;
+		}
+		const DWORD idle = now - use.lastUse;
+		if (idle >= 3500) { Reset(); return; }
+		if (g_functionalBandana && (idle < 180 || (inGesture && idle < 1200))) return;
+		if (Ready(ped)) Restore(ped, now);
 	}
 }
 
@@ -10847,7 +11583,13 @@ namespace StableUnlocker
 	static bool IsEarlyPurchase(uint32_t item, uint32_t region)
 	{
 		if (!item || !region || IsDonorItem(item)) return false;
-		if (!KnownStockRule(item) && std::none_of(s_allowedRules.begin(), s_allowedRules.end(),
+		const auto *stock = KnownStockRule(item);
+		if (stock && stock->region == region)
+		{
+			bool met = false;
+			if (MissionRequirementMet(stock->type, stock->target, met)) return !met;
+		}
+		if (!stock && std::none_of(s_allowedRules.begin(), s_allowedRules.end(),
 			[=](const ProgressionRule &rule) { return rule.item == item; })) return false;
 		bool known = false;
 		const bool early = ReadEarlyPurchase(item, region, known);
@@ -10863,9 +11605,7 @@ namespace StableUnlocker
 				MissionRequirementMet(kMissionRunning, rule.target, running) && running) continue;
 			return true;
 		}
-		const auto *rule = KnownStockRule(item);
-		bool met = false;
-		return rule && rule->region == region && MissionRequirementMet(rule->type, rule->target, met) && !met;
+		return false;
 	}
 
 	static uint32_t PurchaseRegion(uint32_t item)
@@ -11092,5 +11832,709 @@ namespace StableUnlocker
 		if (s_alternateShop.table) UpdateScript<kAlternateScript>(false);
 		s_missionRecords.clear();
 		s_allowedRules.clear();
+	}
+}
+
+namespace WorldMarkers
+{
+	struct HorseSite
+	{
+		const char *label, *fallback;
+		uint32_t model;
+		int x, y;
+	};
+
+	static constexpr HorseSite horses[] = {
+		{ "BREED_ANDALUSIAN_PERLINO", "Perlino Andalusian", joaat_hash("A_C_HORSE_ANDALUSIAN_PERLINO"), 2680, 1930 },
+		{ "BREED_ARABIAN_REDCHESTNUT_PC", "Red Chestnut Arabian", joaat_hash("A_C_HORSE_ARABIAN_REDCHESTNUT_PC"), -2829, -422 },
+		{ "BREED_ARABIAN_WARPEDBRINDLE_PC", "Warped Brindle Arabian", joaat_hash("A_C_HORSE_ARABIAN_WARPEDBRINDLE_PC"), 288, 2293 },
+		{ "BREED_ARABIAN_WHITE", "White Arabian", joaat_hash("A_C_HORSE_ARABIAN_WHITE"), -1940, 1743 },
+		{ "BREED_MUSTANG_TIGERSTRIPEDBAY", "Tiger Striped Bay Mustang", joaat_hash("A_C_HORSE_MUSTANG_TIGERSTRIPEDBAY"), -3914, -3664 }
+	};
+
+	struct Hunt
+	{
+		const char *label, *title, *fallback;
+		uint32_t model, outfit;
+		int x, y;
+	};
+
+	static constexpr Hunt hunts[] = {
+		{ "AT_BEAR_LEGENDARY", "CMPNDM_LEGENDARY_BEAR", "Legendary Bharati Grizzly Bear", joaat_hash("A_C_BEAR_01"), joaat_hash("BEAR_LEGENDARY"), 1499, 1706 },
+		{ "AT_BEAVER_LEGENDARY", "CMPNDM_LEGENDARY_BEAVER", "Legendary Beaver", joaat_hash("A_C_BEAVER_01"), joaat_hash("META_OUTFIT_ANIMAL_ALBINO_BEAVER"), 2452, 647 },
+		{ "AT_RAM_LEGENDARY", "CMPNDM_LEGENDARY_RAM", "Legendary Bighorn Ram", joaat_hash("A_C_BIGHORNRAM_01"), joaat_hash("META_OUTFIT_ANIMAL_ALBINO_BIGHORNRAM"), -869, 840 },
+		{ "AT_BUFFALO_LEGENDARY", "CMPNDM_LEGENDARY_WHITEBUFFALO", "Legendary White Bison", joaat_hash("A_C_BUFFALO_01"), joaat_hash("DISCOVERABLES_WHITE_BUFFALO"), -1690, 1797 },
+		{ "AT_BOAR_LEGENDARY", "CMPNDM_LEGENDARY_BOAR", "Legendary Boar", joaat_hash("A_C_BOAR_01"), joaat_hash("META_OUTFIT_ANIMAL_ALBINO_BOAR"), 2423, -242 },
+		{ "AT_BUCK_LEGENDARY", "CMPNDM_LEGENDARY_BUCK", "Legendary Buck", joaat_hash("A_C_BUCK_01"), joaat_hash("META_OUTFIT_ANIMAL_ALBINO_BUCK"), -2530, -1 },
+		{ "AT_BUFFALO_TATANKA", "CMPNDM_LEGENDARY_TBUFFALO", "Legendary Tatanka Bison", joaat_hash("A_C_BUFFALO_TATANKA_01"), 0, -1854, -2673 },
+		{ "AT_GATOR_BULL", "CMPNDM_LEGENDARY_ALLIGATOR", "Legendary Bullgator", joaat_hash("A_C_ALLIGATOR_02"), 0, 2167, -775 },
+		{ "AT_COUGAR_LEGENDARY", "CMPNDM_LEGENDARY_COUGAR", "Legendary Cougar", joaat_hash("A_C_COUGAR_01"), joaat_hash("COUGAR_LEGENDARY"), -5928, -3003 },
+		{ "AT_COYOTE_LEGENDARY", "CMPNDM_LEGENDARY_COYOTE", "Legendary Coyote", joaat_hash("A_C_COYOTE_01"), joaat_hash("COYOTE_LEGENDARY"), 928, -586 },
+		{ "AT_ELK_LEGENDARY", "CMPNDM_LEGENDARY_ELK", "Legendary Elk", joaat_hash("A_C_ELK_01"), joaat_hash("META_OUTFIT_ANIMAL_ALBINO_ELK"), 615, 1451 },
+		{ "AT_FOX_LEGENDARY", "CMPNDM_LEGENDARY_FOX", "Legendary Fox", joaat_hash("A_C_FOX_01"), joaat_hash("META_OUTFIT_ANIMAL_ALBINO_FOX"), 1313, -992 },
+		{ "AT_MOOSE_LEGENDARY", "CMPNDM_LEGENDARY_MOOSE", "Legendary Moose", joaat_hash("A_C_MOOSE_01"), joaat_hash("META_OUTFIT_ANIMAL_ALBINO_MOOSE"), 2762, 2321 },
+		{ "AT_PANTHER_LEGENDARY", "CMPNDM_LEGENDARY_PANTHER", "Legendary Giaguaro Panther", joaat_hash("A_C_PANTHER_01"), joaat_hash("PANTHER_LEGENDARY"), 1720, -1965 },
+		{ "AT_PRONGHORN_LEGENDARY", "CMPNDM_LEGENDARY_PRONGHORN", "Legendary Pronghorn", joaat_hash("A_C_PRONGHORN_01"), joaat_hash("META_OUTFIT_ANIMAL_ALBINO_PRONGHORN"), -3833, -3592 },
+		{ "AT_WOLF_LEGENDARY", "CMPNDM_LEGENDARY_WOLF", "Legendary Wolf", joaat_hash("A_C_WOLF"), joaat_hash("META_OUTFIT_ANIMAL_LEGENDARY_WOLF"), 212, 1784 },
+	};
+
+	struct Clue { float x, y, z; };
+	static constexpr Clue trails[][3][4] = {
+		{
+			{ { 1496.182f, 1691.789f, 139.896f } },
+			{ { 1466.084f, 1719.992f, 146.583f } }
+		},
+		{
+			{ { 2504.876f, 539.345f, 67.068f }, { 2434.036f, 599.167f, 66.884f }, { 2426.634f, 447.858f, 80.805f } },
+			{ { 2427.003f, 526.239f, 73.172f }, { 2479.031f, 587.511f, 67.573f }, { 2423.946f, 499.920f, 77.553f } },
+			{ { 2401.630f, 484.087f, 87.013f }, { 2510.779f, 560.117f, 69.708f }, { 2423.642f, 537.479f, 70.821f } }
+		},
+		{
+			{ { -945.620f, 851.603f, 129.286f }, { -1084.208f, 835.419f, 116.153f }, { -1054.102f, 867.267f, 121.991f } },
+			{ { -959.266f, 818.441f, 120.111f }, { -1025.412f, 850.984f, 117.683f }, { -1009.462f, 864.066f, 119.961f } },
+			{ { -1002.504f, 798.879f, 117.501f }, { -996.907f, 884.131f, 124.106f }, { -1010.108f, 820.017f, 117.197f } }
+		},
+		{
+			{ { -1784.117f, 1758.255f, 234.525f }, { -1795.752f, 1672.417f, 234.281f }, { -1814.928f, 1779.967f, 234.768f } },
+			{ { -1782.719f, 1705.608f, 238.449f }, { -1803.550f, 1709.577f, 236.291f }, { -1773.520f, 1768.746f, 239.968f } },
+			{ { -1820.111f, 1660.451f, 235.543f }, { -1776.996f, 1762.623f, 237.298f }, { -1743.529f, 1753.779f, 234.322f } }
+		},
+		{
+			{ { 2435.007f, -231.337f, 40.775f }, { 2433.500f, -273.397f, 41.203f }, { 2373.288f, -290.537f, 40.522f } },
+			{ { 2392.101f, -216.588f, 40.658f }, { 2405.278f, -303.848f, 41.370f }, { 2372.459f, -253.984f, 40.745f } },
+			{ { 2362.197f, -227.164f, 40.491f }, { 2363.996f, -280.791f, 40.551f }, { 2416.042f, -257.274f, 41.876f } }
+		},
+		{
+			{ { -2588.639f, 109.972f, 163.920f }, { -2636.783f, 67.090f, 161.489f }, { -2653.483f, 18.084f, 160.357f } },
+			{ { -2560.919f, 88.831f, 172.306f }, { -2630.401f, 4.957f, 159.204f }, { -2612.791f, 34.446f, 161.828f } },
+			{ { -2592.408f, 33.291f, 164.913f }, { -2580.027f, 0.224f, 162.049f }, { -2597.761f, 85.377f, 165.799f } }
+		},
+		{
+			{ { -2017.036f, -2738.402f, 69.047f }, { -1873.564f, -2703.457f, 65.652f }, { -2005.143f, -2649.597f, 66.199f } },
+			{ { -1990.382f, -2699.347f, 66.308f }, { -1910.401f, -2637.600f, 64.192f }, { -1972.138f, -2676.273f, 65.269f } },
+			{ { -1954.561f, -2696.500f, 66.237f }, { -1956.372f, -2642.887f, 65.195f }, { -1969.956f, -2716.733f, 67.201f } }
+		},
+		{
+			{ { 2114.940f, -726.495f, 40.565f }, { 2129.346f, -859.898f, 40.641f }, { 2228.658f, -820.907f, 40.634f } },
+			{ { 2116.437f, -764.708f, 40.583f }, { 2160.590f, -850.282f, 40.540f }, { 2187.157f, -819.414f, 40.638f } },
+			{ { 2122.984f, -796.656f, 40.687f }, { 2167.422f, -827.317f, 40.639f }, { 2150.882f, -809.578f, 40.520f } }
+		},
+		{
+			{ { -5864.640f, -3044.665f, 1.488f }, { -5929.088f, -2913.887f, -9.259f }, { -5900.400f, -3070.092f, 2.917f }, { -5978.562f, -3055.332f, 1.198f } },
+			{ { -5878.279f, -2993.169f, -1.380f }, { -5923.116f, -2955.673f, -6.553f }, { -5874.387f, -3020.011f, 0.047f }, { -5983.962f, -2993.239f, -2.536f } },
+			{ { -5927.580f, -2993.242f, -5.325f }, { -5928.657f, -2996.074f, -5.528f }, { -5894.690f, -2973.816f, -1.836f }, { -5944.325f, -2964.139f, -5.583f } }
+		},
+		{
+			{ { 801.100f, -532.305f, 83.842f }, { 748.208f, -465.059f, 78.014f }, { 789.540f, -418.950f, 80.750f }, { 884.940f, -494.225f, 84.851f } },
+			{ { 762.240f, -474.345f, 80.682f }, { 753.547f, -431.908f, 79.468f }, { 741.303f, -461.668f, 77.277f }, { 814.492f, -445.070f, 82.161f } },
+			{ { 808.729f, -460.920f, 83.545f }, { 822.611f, -422.494f, 81.073f }, { 787.809f, -489.387f, 81.066f }, { 779.813f, -444.001f, 80.688f } }
+		},
+		{
+			{ { 750.888f, 1620.882f, 209.443f }, { 685.803f, 1660.674f, 204.474f }, { 732.700f, 1724.175f, 224.050f } },
+			{ { 754.349f, 1644.338f, 214.330f }, { 714.128f, 1680.967f, 214.600f }, { 745.912f, 1681.867f, 222.813f } },
+			{ { 728.815f, 1671.792f, 217.123f }, { 753.950f, 1699.531f, 228.809f }, { 712.725f, 1653.926f, 212.128f } }
+		},
+		{
+			{ { 1265.750f, -1001.624f, 66.085f }, { 1334.535f, -1051.431f, 66.456f }, { 1345.735f, -960.056f, 52.212f } },
+			{ { 1295.772f, -1028.154f, 79.204f }, { 1347.425f, -999.254f, 58.364f }, { 1323.649f, -932.965f, 53.886f } },
+			{ { 1364.911f, -1010.959f, 55.618f }, { 1377.098f, -957.198f, 50.371f }, { 1297.409f, -962.699f, 64.242f } }
+		},
+		{
+			{ { 2829.791f, 2216.657f, 156.692f }, { 2703.875f, 2282.570f, 158.608f }, { 2706.429f, 2187.776f, 157.739f } },
+			{ { 2763.556f, 2268.943f, 157.373f }, { 2709.607f, 2206.442f, 156.364f }, { 2744.499f, 2205.549f, 156.539f } },
+			{ { 2737.672f, 2169.843f, 156.081f }, { 2760.128f, 2198.124f, 155.971f }, { 2718.780f, 2279.259f, 156.853f } }
+		},
+		{
+			{ { 1669.679f, -1924.351f, 49.364f }, { 1725.326f, -2005.162f, 44.886f }, { 1735.008f, -1957.868f, 46.236f }, { 1662.093f, -2009.445f, 46.027f } },
+			{ { 1648.609f, -1937.568f, 51.147f }, { 1695.925f, -2006.409f, 43.618f }, { 1716.024f, -1986.073f, 45.992f }, { 1667.511f, -1975.518f, 45.496f } },
+			{ { 1648.067f, -1972.571f, 47.102f }, { 1655.629f, -1994.532f, 46.279f }, { 1691.658f, -1984.159f, 44.161f }, { 1679.622f, -1943.409f, 47.086f } }
+		},
+		{
+			{ { -3791.538f, -3588.952f, 45.888f }, { -3931.341f, -3602.614f, 52.859f }, { -3863.263f, -3523.039f, 55.300f }, { -3861.089f, -3673.926f, 40.741f } },
+			{ { -3846.066f, -3542.332f, 52.000f }, { -3886.203f, -3649.990f, 43.989f }, { -3809.473f, -3562.398f, 49.992f }, { -3785.587f, -3632.509f, 39.925f } },
+			{ { -3889.806f, -3592.100f, 50.837f }, { -3859.016f, -3680.142f, 39.953f }, { -3836.116f, -3606.811f, 44.159f }, { -3799.886f, -3588.556f, 46.021f } }
+		},
+		{
+			{ { 225.384f, 1919.657f, 204.467f }, { 137.192f, 1897.371f, 201.473f }, { 242.483f, 1830.810f, 199.637f } },
+			{ { 235.378f, 1869.217f, 203.850f }, { 157.931f, 1864.147f, 200.574f }, { 193.867f, 1832.833f, 201.079f } },
+			{ { 206.524f, 1831.741f, 201.080f }, { 182.085f, 1916.186f, 204.755f }, { 153.379f, 1873.394f, 200.401f } }
+		},
+	};
+	static_assert(_countof(trails) == _countof(hunts), "Hunt trails");
+
+	static int ActiveClues(Vector3 (&positions)[10])
+	{
+		constexpr int volumes = 36581;
+		uint32_t count = 0;
+		if (!RdG(volumes, count) || count != _countof(positions)) return 0;
+		int n = 0;
+		for (int i = 0; i < int(_countof(positions)); ++i)
+		{
+			const int slot = volumes + 1 + 2 * i;
+			uint32_t state = 0, volume = 0;
+			if (!RdG(slot + 1, state) || state != 1 || !RdG(slot, volume) || !volume) continue;
+			if (invoke<BOOL>(0x92A78D0BEDB332A3ull, volume))
+				positions[n++] = invoke<Vector3>(0xF70F00013A62F866ull, volume);
+		}
+		return n;
+	}
+
+	static const Clue &NextClue(int index, const Vector3 &player, const Vector3 *positions, int n)
+	{
+		const auto &path = trails[index];
+		const Clue *best = &path[0][0];
+		float distance = 0.0f;
+		int priority = -1;
+		for (int stage = 0; stage < 3; ++stage)
+		{
+			for (const auto &clue : path[stage])
+			{
+				if (clue.x == 0 && clue.y == 0) break;
+				bool active = false;
+				for (int i = 0; i < n; ++i)
+				{
+					const float x = positions[i].x - clue.x, y = positions[i].y - clue.y, z = positions[i].z - clue.z;
+					if (x * x + y * y + z * z < 1.0f) { active = true; break; }
+				}
+				if (!active && stage != 0) continue;
+				const int rank = active ? stage + 1 : 0;
+				const float dx = clue.x - (active ? player.x : float(hunts[index].x));
+				const float dy = clue.y - (active ? player.y : float(hunts[index].y));
+				const float d = dx * dx + dy * dy;
+				if (rank > priority || (rank == priority && d < distance))
+				{
+					best = &clue;
+					distance = d;
+					priority = rank;
+				}
+			}
+		}
+		return *best;
+	}
+
+	static const char *const trophies[] = {
+		"PROVISION_TALISMAN_BOAR_TUSK", "PROVISION_TRINKET_CAT_EYE", "PROVISION_TRINKET_HAWK_TALON",
+		"PROVISION_TRINKET_SHARK_TOOTH", "PROVISION_TRINKET_TURTLE_SHELL"
+	};
+	static const char *const rivals[] = {
+		"BREED_AMERICANSTANDARDBRED_BLACK", "BREED_NOKOTA_WHITEROAN", "BREED_THOROUGHBRED_BRINDLE"
+	};
+
+	static bool removed[_countof(horses)] = {};
+	static bool finished[_countof(rivals)] = {};
+	static bool lost[_countof(rivals)] = {};
+	static ULONGLONG nextScan = 0, nextRace = 0;
+
+	static bool ValidText(const string &s)
+	{
+		return !s.empty() && s != "NULL" && s != "STRING" && s != "~NULL~";
+	}
+
+	static string Label(const string &key, const string &fallback)
+	{
+		const bool hex = key.size() == 10 && key.compare(0, 2, "0x") == 0 &&
+			key.find_first_not_of("0123456789abcdefABCDEF", 2) == string::npos;
+		if (!hex)
+		{
+			const string text = LocalizedMenuTitle(key.c_str(), "");
+			if (ValidText(text) && text != key) return text;
+		}
+		const uint32_t hash = hex ? static_cast<uint32_t>(strtoul(key.c_str(), nullptr, 16)) : Joaat(key.c_str());
+		const string text = TrimText(invoke<const char *>(0xBD5DD5EAE2B6CE14ull, hash));
+		return ValidText(text) && text != key ? text : fallback;
+	}
+
+	static string Literal(const string &key)
+	{
+		static const char *const phrases[][3] = {
+			{ "Abandoned Mine", "Horse Spawn Point", "Horse Race" },
+			{ u8"Mine abandonnée", u8"Point d'apparition des chevaux", u8"Course de chevaux" },
+			{ u8"Verlassene Mine", u8"Pferde-Fundort", u8"Pferderennen" },
+			{ u8"Miniera abbandonata", u8"Punto di comparsa dei cavalli", u8"Corsa di cavalli" },
+			{ u8"Mina abandonada", u8"Punto de aparición de caballos", u8"Carrera de caballos" },
+			{ u8"Mina abandonada", u8"Ponto de aparecimento de cavalos", u8"Corrida de cavalos" },
+			{ u8"Opuszczona kopalnia", u8"Miejsce pojawiania się koni", u8"Wyścig konny" },
+			{ u8"Заброшенная шахта", u8"Место появления лошадей", u8"Скачки" },
+			{ u8"버려진 광산", u8"말 출현 지점", u8"경마" },
+			{ u8"廢棄礦坑", u8"馬匹出現地點", u8"賽馬" },
+			{ u8"廃坑", u8"馬の出現地点", u8"競馬" },
+			{ u8"Mina abandonada", u8"Punto de aparición de caballos", u8"Carrera de caballos" },
+			{ u8"废弃矿井", u8"马匹出现地点", u8"赛马" }
+		};
+		const unsigned lang = invoke<unsigned>(0xDB917DA5C6835FCCull);
+		for (int j = 0; j < 3; ++j)
+			if (key == phrases[0][j]) return phrases[lang < _countof(phrases) ? lang : 0][j];
+		return key;
+	}
+
+	static bool SetHunt(MarkerEntry &m, int index)
+	{
+		for (const auto &existing : g_markers)
+			if (existing.legend == index) return false;
+		const auto &site = hunts[index];
+		m.legend = index;
+		m.x = float(site.x);
+		m.y = float(site.y);
+		m.z = 0;
+		if (!m.sprite) m.sprite = 675509286;
+		m.name = Label(site.title, "");
+		if (m.name.empty()) m.name = Label(site.label, site.fallback);
+		return true;
+	}
+
+	static bool Parse(MarkerEntry &m, bool coords)
+	{
+		const string &key = m.name;
+		for (int i = 0; i < int(_countof(horses)); ++i)
+		{
+			if (key != horses[i].label) continue;
+			m.horse = i;
+			m.x = float(horses[i].x);
+			m.y = float(horses[i].y);
+			m.z = 0;
+			m.name = Label(horses[i].label, horses[i].fallback);
+			return true;
+		}
+		for (int i = 0; i < int(_countof(hunts)); ++i)
+			if (key == hunts[i].title) return SetHunt(m, i);
+		if (!coords) return false;
+
+		const auto sep = key.find(" x ");
+		if (sep != string::npos && (key.compare(0, sep, "0xFC75184E") == 0 || key.compare(0, sep, "MP_RACE") == 0))
+		{
+			const string breed = Trim(key.substr(sep + 3));
+			for (int i = 0; i < int(_countof(rivals)); ++i)
+				if (breed == rivals[i]) m.rival = i;
+			static const char *const backups[] = { "Black American Standardbred", "White Roan Nokota", "Brindle Thoroughbred" };
+			m.name = Label(key.substr(0, sep), Literal("Horse Race")) + " x " +
+				Label(breed, m.rival >= 0 ? string(backups[m.rival]) : breed);
+			return true;
+		}
+
+		const auto paren = key.find(" (");
+		const string head = key.substr(0, paren);
+		for (int i = 0; i < int(_countof(trophies)); ++i)
+			if (head == trophies[i]) m.trophy = i;
+		if (head.compare(0, 10, "PROVISION_") == 0)
+		{
+			static const char *const backups[] = {"Boar Tusk Talisman", "Cat Eye Trinket", "Hawk Talon Trinket",
+				"Shark Tooth Trinket", "Turtle Shell Trinket"};
+			string title = Label(head, m.trophy >= 0 ? string(backups[m.trophy]) : head);
+			if (paren != string::npos && key.back() == ')')
+			{
+				string part = key.substr(paren + 2, key.size() - paren - 3);
+				if (part == "Legendary Boar Tusk" || part == "PROVISION_BOAR_TUSK_LEGENDARY")
+					part = Label("PROVISION_BOAR_TUSK_LEGENDARY", "Legendary Boar Tusk");
+				else if (part == "CMPNDM_LEGENDARY_BOAR") part = Label(part, "Legendary Boar");
+				else if (part == "PROVISION_RF_WOOD_COBALT") part = Label(part, "Cobalt Petrified Wood");
+				else if (part == "PROVISION_EARRING_GOLD") part = Label(part, "Gold Earring");
+				else if (part.compare(0, 10, "PROVISION_") == 0) part = Label(part, part);
+				title += " (" + part + ")";
+			}
+			m.name = title;
+		}
+		else if (head.compare(0, 6, "BREED_") == 0) m.name = Label(key, key);
+		else m.name = Literal(key);
+		return true;
+	}
+
+	static void AddHunts()
+	{
+		for (int i = 0; i < int(_countof(hunts)); ++i)
+		{
+			MarkerEntry m = {};
+			if (SetHunt(m, i)) g_markers.push_back(m);
+		}
+	}
+
+	static void Drop(MarkerEntry &m)
+	{
+		if (m.blip && RADAR::DOES_BLIP_EXIST(m.blip)) RADAR::REMOVE_BLIP(&m.blip);
+		m.blip = 0;
+	}
+
+	static void ClearBlips()
+	{
+		g_markersReady = false;
+		for (auto &m : g_markers) Drop(m);
+		RamHerbs::Clear();
+		nextScan = 0;
+	}
+
+	static void Reset()
+	{
+		ClearBlips();
+		for (auto &m : g_markers) m.target = 0;
+		InterlockedExchange(&pending, 0);
+		std::fill_n(removed, _countof(removed), false);
+		std::fill_n(finished, _countof(finished), false);
+		std::fill_n(lost, _countof(lost), false);
+		nextRace = 0;
+	}
+
+	static void UpdateRaces(ULONGLONG now)
+	{
+		if (!g_horseRaces || now < nextRace) return;
+		nextRace = now + 400;
+		const int instances = SCRIPT::_GET_NUMBER_OF_INSTANCES_OF_SCRIPT_WITH_NAME_HASH(joaat_hash("beat_horse_race"));
+		if (!instances && !g_markersVisible && now < nextScan) return;
+
+		constexpr int encounters = 17504 + 42;
+		constexpr int horseRace = encounters + 1 + 27 * 8;
+		constexpr int history = 17504 + 1003;
+		uint32_t count = 0, sp = 0, closed = 0;
+		if (!RdG(1572887 + 12, sp) || sp != 0xFFFFFFFFu) return;
+		if (RdG(encounters, count) && count == 120 && RdG(horseRace + 6, closed) && closed == 1)
+		{
+			std::fill_n(finished, _countof(finished), true);
+			return;
+		}
+		if (!RdG(history, count) || !count || count > 180) return;
+		static uint64_t records[180][6];
+		if (!Satchel_Read(reinterpret_cast<uintptr_t>(getGlobalPtr(history + 1)), records,
+			count * sizeof(records[0]))) return;
+		uint32_t result[3] = {};
+		for (uint32_t i = 0; i < count; ++i)
+		{
+			const uint32_t id = static_cast<uint32_t>(records[i][0]);
+			if (id == 27 || id == 147 || id == 267)
+				result[(id - 27) / 120] = static_cast<uint32_t>(records[i][1]);
+		}
+		if (instances == 1)
+		{
+			auto value = [](int n, uint32_t &out)
+			{
+				auto *slot = getStaticPtr("beat_horse_race", n);
+				return slot && Satchel_Read(reinterpret_cast<uintptr_t>(slot), out);
+			};
+			uint32_t id, rival, first, last;
+			if (value(18, id) && id == 27 && value(402, rival) && rival < 3 && result[rival] == 3 &&
+				value(786, first) && (first == 1 || first == 2) && value(14, last) && (last == 1 || last == 2))
+				lost[rival] = first != 1 || last != 2;
+		}
+		for (int i = 0; i < 3; ++i)
+		{
+			if (result[i] != 3) lost[i] = false;
+			finished[i] = result[i] == 3 && !lost[i];
+		}
+	}
+
+	static void Show(MarkerEntry &m, float x, float y, float z)
+	{
+		const int sprite = (m.legend >= 0 && m.target) ? m.animalSprite : (m.sprite ? m.sprite : 960467426);
+		const bool create = !m.blip || !RADAR::DOES_BLIP_EXIST(m.blip);
+		if (create)
+		{
+			m.blip = invoke<Blip>(0x554D9D53F696D002ull, 0x63351D54u, x, y, z);
+			if (!m.blip) return;
+			if (!g_markersVisible) PositionMarker(m.blip, x, y, z);
+			RADAR::SET_BLIP_SCALE(m.blip, 0.8f);
+		}
+		else if (g_markersVisible && (x != m.lastX || y != m.lastY || z != m.lastZ))
+			RADAR::SET_BLIP_COORDS(m.blip, x, y, z);
+		if (create || m.currentSprite != sprite)
+		{
+			RADAR::SET_BLIP_SPRITE(m.blip, sprite, TRUE);
+			if (!m.name.empty()) RADAR::_0x9CB1A1623062F402(m.blip, reinterpret_cast<Any *>(const_cast<char *>(m.name.c_str())));
+			m.currentSprite = sprite;
+		}
+		m.lastX = x;
+		m.lastY = y;
+		m.lastZ = z;
+	}
+
+	static bool Legendary(Ped p, int index)
+	{
+		const auto &hunt = hunts[index];
+		if (invoke<int>(0xF8B48A361DC388AEull, p) == 2 ||
+			invoke<Hash>(0x964000D355219FC0ull, p) == Joaat(hunt.label)) return true;
+		return hunt.outfit && invoke<Hash>(0x30569F348D126A5Aull, p) == hunt.outfit;
+	}
+
+	static bool Wild(Ped p)
+	{
+		return invoke<BOOL>(0x3B005FF0538ED2A9ull, p) != FALSE;
+	}
+
+	static constexpr int horseCount = _countof(horses), huntCount = _countof(hunts);
+
+	static int StoryMissionState(int table, int index)
+	{
+		const bool stage = table == 1347702;
+		const int entry = table + 1 + index * (stage ? 49 : 74);
+		uint32_t count = 0, mission = 0, state = 0;
+		if (!RdG(table, count) || count <= static_cast<uint32_t>(index) ||
+			!RdG(entry + (stage ? 15 : 1), mission) || mission >= 771) return -1;
+		if (!mission) return 0;
+		if (!RdG(12106 + 1 + static_cast<int>(mission) * 7 + 1, state) || state > 6) return -1;
+		return static_cast<int>(state);
+	}
+
+	static bool BeaverHuntAllowed()
+	{
+		const int state = StoryMissionState(1347702, 123);
+		if (state < 0 || (state >= 1 && state <= 4)) return false;
+		constexpr int entry = 1347702 + 1 + 123 * 49;
+		uint32_t thread = 0, flags = 0;
+		if (!RdG(entry + 42, thread) || !RdG(entry + 13, flags)) return false;
+		return !thread || (flags & 4u) || !SCRIPT::IS_THREAD_ACTIVE(static_cast<int>(thread), FALSE);
+	}
+
+	static void ReadHuntAvailability(bool (&available)[huntCount])
+	{
+		constexpr int hunting = 40 + 9319;
+		uint32_t count = 0, now = 0;
+		if (!RdG(hunting, count) || count != huntCount || !RdG(1899515, now)) return;
+
+		for (int i = 0; i < huntCount; ++i)
+		{
+			const int entry = hunting + 1 + i * 4;
+			uint32_t killed = 0, retry = 0;
+			if (!RdG(entry + 1, killed) || killed || !RdG(entry + 2, retry) ||
+				static_cast<int32_t>(now) < static_cast<int32_t>(retry)) continue;
+
+			switch (i)
+			{
+			case 0:
+			{
+				const int state = StoryMissionState(1835011, 58);
+				available[i] = state >= 0 && state != 3 && state != 4;
+				break;
+			}
+			case 1:
+				available[i] = BeaverHuntAllowed();
+				break;
+			case 7:
+				available[i] = StoryMissionState(1347702, 68) >= 5;
+				break;
+			case 13:
+				available[i] = invoke<BOOL>(0xC4B660C7B6040E75ull, joaat_hash("SP_CHAL_LEGENDARY_PANTHER")) != FALSE;
+				break;
+			default:
+				available[i] = true;
+			}
+		}
+	}
+
+	static void FindAnimals(Ped player, Ped (&animals)[horseCount + huntCount], const bool (&available)[huntCount])
+	{
+		static int peds[512];
+		int n = SafeWorldGetAllPeds(peds, _countof(peds));
+		if (n <= 0)
+		{
+			int nearby[65] = {64};
+			n = (std::min)(64, PED::GET_PED_NEARBY_PEDS(player, nearby, -1, -1));
+			if (n > 0) std::copy_n(nearby + 1, n, peds);
+		}
+		for (int i = 0; i < n && i < int(_countof(peds)); ++i)
+		{
+			const Ped ped = peds[i];
+			if (!ped || ped == player || !ENTITY::DOES_ENTITY_EXIST(ped) || ENTITY::IS_ENTITY_DEAD(ped)) continue;
+			const Hash model = ENTITY::GET_ENTITY_MODEL(ped);
+			for (int j = 0; j < int(_countof(horses)); ++j)
+			{
+				const auto &site = horses[j];
+				if (site.model != model || animals[j] || !Wild(ped)) continue;
+				const Vector3 p = ENTITY::GET_ENTITY_COORDS(ped, TRUE, TRUE);
+				const float dx = p.x - site.x, dy = p.y - site.y;
+				if (dx * dx + dy * dy > 700.0f * 700.0f) continue;
+				if (std::any_of(g_spawnedPeds.begin(), g_spawnedPeds.end(),
+					[ped](const SpawnedPed &s) { return s.ped == ped; })) continue;
+				animals[j] = ped;
+			}
+			for (int j = 0; j < int(_countof(hunts)); ++j)
+			{
+				if (!available[j] || animals[horseCount + j] || hunts[j].model != model) continue;
+				if (ENTITY::IS_ENTITY_VISIBLE(ped) && Legendary(ped, j)) animals[horseCount + j] = ped;
+			}
+		}
+	}
+
+	static void Scan(Ped player)
+	{
+		bool obtained[_countof(trophies)] = {};
+		if (RamHerbs::enabled && ITEMS::_0x13D234A2A3F66E63(player) == kSatchelStoryInventory && !ITEMS::_0x7C7E4AB748EA3B07())
+		{
+			for (size_t i = 0; i < _countof(trophies); ++i)
+				obtained[i] = invoke<int>(0xE787F05DFC977BDEull, kSatchelStoryInventory, Joaat(trophies[i]), FALSE) > 0;
+		}
+
+		constexpr int exitPursuedByABruisedEgo = 15;
+		const bool hoseaHuntComplete = StoryMissionState(1835011, exitPursuedByABruisedEgo) >= 5;
+		bool available[huntCount] = {}, owned[horseCount] = {};
+		if (hoseaHuntComplete) ReadHuntAvailability(available);
+
+		SlotInfo slots[kSlots] = {};
+		if (hoseaHuntComplete && ReadOnlineSlots(slots))
+			for (const auto &s : slots)
+				if (s.state)
+					for (size_t i = 0; i < _countof(horses); ++i)
+						if (s.model == horses[i].model) owned[i] = true;
+
+		const Vector3 pos = ENTITY::GET_ENTITY_COORDS(player, TRUE, TRUE);
+		Ped animals[horseCount + huntCount] = {};
+		bool nearby = false, nearHunt = false;
+		for (auto &m : g_markers)
+		{
+			if (m.legend < 0 && m.horse < 0) continue;
+			if (!hoseaHuntComplete || (m.legend >= 0 && !available[m.legend])) { m.target = 0; continue; }
+			const float dx = m.x - pos.x, dy = m.y - pos.y;
+			if (dx * dx + dy * dy < 800.0f * 800.0f)
+			{
+				nearby = true;
+				if (m.legend >= 0) nearHunt = true;
+			}
+			if (!m.target) continue;
+			if (!ENTITY::DOES_ENTITY_EXIST(m.target)) { m.target = 0; continue; }
+			const Hash model = ENTITY::GET_ENTITY_MODEL(m.target);
+			if (m.horse >= 0 && model == horses[m.horse].model)
+			{
+				if (ENTITY::IS_ENTITY_DEAD(m.target) || !Wild(m.target)) removed[m.horse] = true;
+				else animals[m.horse] = m.target;
+			}
+			else if (m.legend >= 0 && model == hunts[m.legend].model && !ENTITY::IS_ENTITY_DEAD(m.target) &&
+				ENTITY::IS_ENTITY_VISIBLE(m.target) && Legendary(m.target, m.legend))
+				animals[horseCount + m.legend] = m.target;
+		}
+
+		if (nearby) FindAnimals(player, animals, available);
+		Vector3 positions[10] = {};
+		const int clueCount = nearHunt ? ActiveClues(positions) : 0;
+		for (auto &m : g_markers)
+		{
+			bool hidden = (m.trophy >= 0 && obtained[m.trophy]) || (m.rival >= 0 && g_horseRaces && finished[m.rival]);
+			if (m.horse >= 0)
+			{
+				m.target = animals[m.horse];
+				if (m.target) removed[m.horse] = false;
+				else hidden = !hoseaHuntComplete || removed[m.horse] || owned[m.horse];
+			}
+			else if (m.legend >= 0)
+			{
+				m.target = animals[horseCount + m.legend];
+				hidden = !available[m.legend];
+			}
+			if (hidden) Drop(m);
+			else if (m.legend >= 0 && !m.target)
+			{
+				const auto &clue = NextClue(m.legend, pos, positions, clueCount);
+				Show(m, clue.x, clue.y, clue.z);
+			}
+			else if (!m.target) Show(m, m.x, m.y, m.z);
+		}
+	}
+
+	static void ApplyToggle()
+	{
+		if (!g_markersReady || !InterlockedExchange(&pending, 0)) return;
+		g_markersVisible = !g_markersVisible;
+		for (const auto &m : g_markers)
+			if (m.blip && RADAR::DOES_BLIP_EXIST(m.blip))
+				PositionMarker(m.blip, m.lastX, m.lastY, m.lastZ);
+		for (const auto &pin : RamHerbs::active)
+			if (pin.blip && RADAR::DOES_BLIP_EXIST(pin.blip))
+				PositionMarker(pin.blip, pin.x, pin.y, 0.0f);
+
+		nextRace = nextScan = RamHerbs::nextUpdate = 0;
+	}
+
+	static void ToggleFromKey()
+	{
+		InterlockedXor(&pending, 1);
+		if (!TryAcquireSRWLockExclusive(&markerLock)) return;
+		ApplyToggle();
+		ReleaseSRWLockExclusive(&markerLock);
+	}
+
+	static void Update()
+	{
+		const ULONGLONG now = GetTickCount64();
+		static ULONGLONG nextIdle = 0, nextMove = 0;
+		static bool session = false;
+		static uint32_t storyThread = 0;
+		if (!pending && (!g_markersReady || !g_markersVisible) && now < nextIdle && now < nextScan) return;
+		nextIdle = now + 400;
+		const bool online = NETWORK::NETWORK_IS_SESSION_ACTIVE() || NETWORK::NETWORK_IS_GAME_IN_PROGRESS();
+		if (online || DLC2::GET_IS_LOADING_SCREEN_ACTIVE())
+		{
+			if (session || pending) Reset();
+			if (online || !storyThread) g_markersVisible = false;
+			if (online) storyThread = 0;
+			session = false;
+			nextScan = now + 400;
+			return;
+		}
+		const Ped player = PLAYER::PLAYER_PED_ID();
+		if (!ENTITY::DOES_ENTITY_EXIST(player) || ENTITY::IS_ENTITY_DEAD(player))
+		{
+			if (g_markersReady) ClearBlips();
+			InterlockedExchange(&pending, 0);
+			nextScan = now + 400;
+			return;
+		}
+		if (!g_markersReady || now >= nextScan)
+		{
+			constexpr int mainStoryScript = 23 + 1;
+			uint32_t current = 0;
+			if (RdG(mainStoryScript, current) && current && current != 0xFFFFFFFFu &&
+				current != storyThread && SCRIPT::IS_THREAD_ACTIVE(static_cast<int>(current), FALSE))
+			{
+				if (storyThread)
+				{
+					Reset();
+					g_markersVisible = false;
+				}
+				storyThread = current;
+			}
+			constexpr int eastwardBound = 4;
+			const int state = StoryMissionState(1835011, eastwardBound);
+			if (state < 5)
+			{
+				if (g_markersReady) ClearBlips();
+				if (state >= 0) g_markersVisible = false;
+				InterlockedExchange(&pending, 0);
+				nextScan = now + 400;
+				return;
+			}
+		}
+		session = true;
+		if (!g_markersReady)
+		{
+			TEXTURE::REQUEST_STREAMED_TEXTURE_DICT("blips", FALSE);
+			TEXTURE::REQUEST_STREAMED_TEXTURE_DICT("blips_mp", FALSE);
+			nextRace = nextScan = 0;
+		}
+		UpdateRaces(now);
+		const bool scan = now >= nextScan;
+		if (scan)
+		{
+			Scan(player);
+			nextScan = now + (g_markersVisible ? 500 : 1200);
+		}
+		if (scan || (g_markersVisible && now >= nextMove))
+		{
+			nextMove = now + 80;
+			for (auto &m : g_markers)
+			{
+				if (!m.target || !ENTITY::DOES_ENTITY_EXIST(m.target)) continue;
+				if (ENTITY::IS_ENTITY_DEAD(m.target))
+				{
+					Drop(m);
+					continue;
+				}
+				const Vector3 p = ENTITY::GET_ENTITY_COORDS(m.target, TRUE, TRUE);
+				Show(m, p.x, p.y, p.z);
+			}
+		}
+		g_markersReady = true;
+	}
+
+	static void Tick()
+	{
+		if (!TryAcquireSRWLockExclusive(&markerLock)) return;
+		Update();
+		if (pending) ApplyToggle();
+		RamHerbs::Tick();
+		ReleaseSRWLockExclusive(&markerLock);
 	}
 }
