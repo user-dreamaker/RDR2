@@ -7783,8 +7783,8 @@ static void ShowMountedHorseOnReveal(DWORD now)
 	options[0] = durationMs;
 	message[1] = reinterpret_cast<uintptr_t>(breed.c_str());
 	message[2] = reinterpret_cast<uintptr_t>(coat.c_str());
-	message[4] = Joaat("ITEMTYPE_TEXTURES");
-	message[5] = Joaat("TRANSACTION_HORSE_BOND");
+	message[4] = Joaat("HUD_TOASTS");
+	message[5] = Joaat("TOAST_HORSE_BOND");
 	message[7] = 1;
 	invoke<int>(0x26E87218390E6729ull, options, message, TRUE, TRUE);
 	lastShown = now;
