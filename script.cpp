@@ -3,10 +3,12 @@
 #include <algorithm>
 #include <cmath>
 #include <array>
+#include <initializer_list>
 #include <vector>
 #include <string>
 
 #include <Psapi.h>
+#include <xmllite.h>
 #include <intrin.h>
 #include <winver.h>
 
@@ -33,7 +35,8 @@ static void SniperHook_SetDisguised(bool disguised);
 void SniperHook_Shutdown();
 
 void OnlineHorses_Init();
-namespace MangyBackup { static void Begin(); static void Tick(); }
+namespace OnlineHorsePrices { static void Update(bool active); }
+namespace MangyBackup { static void Start(HMODULE module); static void Begin(); static void Tick(); static void Restore(); }
 static bool StableShopUiActive();
 
 class StableShopFrame
@@ -53,12 +56,36 @@ public:
 };
 
 void OnlineHorses_Tick(StableShopFrame &stable);
+namespace Braithwaite
+{
+	static bool enabled = false;
+	static constexpr uint32_t brand = 0x9B9012A0u;
+	static unordered_set<uint32_t> shopModels;
+	static void Track(Ped horse, uint32_t model, bool active);
+	static void Reset();
+	static void Tick(StableShopFrame &stable);
+}
 void StoryHorseRename_Tick();
+namespace HorseFence
+{
+	static bool enabled = false;
+	static constexpr DWORD clayModel = 0xDBCB9834;
+	static unordered_map<uint32_t, vector<size_t>> specialOffers;
+	static int stableIndex = -1;
+	static void Configure();
+	static bool ClivePresent();
+	static bool CanTrade(bool braithwaite = false);
+	static int StockGender(int offer);
+	static Ped StockPed(int offer, DWORD model);
+	static void Sold(int offer, Ped ped);
+	static void Tick();
+	static void Update(bool active);
+}
 static void BountyFreeRoam_Tick();
 static void NoForcedHolstering_Tick();
 static void StableNpcCalm_Tick();
 static void BlanketRemover_Tick();
-namespace RoadEncounters { static void ReleaseEscortBlock(); }
+namespace RoadEncounters { static void ReleaseEscortBlock(); static void ReleaseRaceBlock(); }
 static void RoadEncounters_Tick();
 namespace FunctionalBandana { static void Tick(Ped ped); }
 static bool IsFaceCovered(Ped ped);
@@ -88,8 +115,6 @@ namespace Tailor
 	static void Shutdown();
 }
 
-extern HMODULE g_hModule;
-
 HMODULE g_hModule = nullptr;
 
 extern int g_markerToggle;
@@ -106,11 +131,14 @@ BOOL APIENTRY DllMain(HMODULE hInstance, DWORD reason, LPVOID lpReserved)
 		scriptRegisterAdditionalThread(hInstance, HudScriptMain);
 		keyboardHandlerRegister(OnKeyboardMessage);
 		NoAutosaveAlert::Start(hInstance);
+		MangyBackup::Start(hInstance);
 		break;
 	case DLL_PROCESS_DETACH:
 		if (!lpReserved)
 		{
 			RoadEncounters::ReleaseEscortBlock();
+			RoadEncounters::ReleaseRaceBlock();
+			MangyBackup::Restore();
 			NoAutosaveAlert::Restore();
 			Satchel_CancelScan();
 			Satchel_ReapScan();
@@ -118,6 +146,8 @@ BOOL APIENTRY DllMain(HMODULE hInstance, DWORD reason, LPVOID lpReserved)
 			Gunsmith::Shutdown();
 			Tailor::Shutdown();
 			SaddleStats::Shutdown();
+			OnlineHorsePrices::Update(false);
+			HorseFence::Update(false);
 			StableUnlocker::Shutdown();
 			BlackwaterShops::Shutdown();
 		}
@@ -129,15 +159,6 @@ BOOL APIENTRY DllMain(HMODULE hInstance, DWORD reason, LPVOID lpReserved)
 	return TRUE;
 }
 
-extern int g_menuToggle;
-extern int g_selectKey;
-extern int g_backKey;
-extern int g_upKey;
-extern int g_downKey;
-extern int g_rightKey;
-extern int g_leftKey;
-extern std::vector<int> g_menuExitKeys;
-
 int g_menuToggle = 113;
 int g_refreshKey = 0;
 vector<int> g_menuExitKeys;
@@ -147,7 +168,6 @@ int g_upKey      = 38;
 int g_downKey    = 40;
 int g_rightKey   = 39;
 int g_leftKey    = 37;
-extern int g_altF4;
 
 int g_altF4 = 1;
 int g_fps = 0;
@@ -168,20 +188,21 @@ static bool g_escort = false;
 static bool g_horseSpawnpoints = false;
 static bool g_legendaryAnimals = false;
 static bool g_talismansTrinkets = false;
+static bool g_pamphlets = false;
+static bool g_dreamcatchers = false;
+static bool g_gangs = false;
+static bool g_treasureMaps = false;
 
 int g_perfectHorses = 1;
 int g_perfectHorsesHealth = 6;
 int g_perfectHorsesStamina = 6;
 int g_perfectHorsesSpeed = 7;
 int g_perfectHorsesAcceleration = 7;
-int g_apocalypseVisuals = 1;
 
 const int KEYS_SIZE = 255;
 
 struct {
 	DWORD time;
-	BOOL isWithAlt;
-	BOOL wasDownBefore;
 	BOOL isUpNow;
 	BOOL initialized;
 } keyStates[KEYS_SIZE];
@@ -190,7 +211,7 @@ const int NOW_PERIOD = 100, MAX_DOWN = 5000;
 
 namespace WorldMarkers { static void ToggleFromKey(); }
 
-void OnKeyboardMessage(DWORD key, WORD repeats, BYTE scanCode, BOOL isExtended, BOOL isWithAlt, BOOL wasDownBefore, BOOL isUpNow)
+void OnKeyboardMessage(DWORD key, WORD repeats, BYTE scanCode, BOOL isExtended, BOOL isWithAlt, BOOL, BOOL isUpNow)
 {
 	if (key == VK_F4 && isWithAlt && !isUpNow && g_altF4)
 	{
@@ -199,8 +220,6 @@ void OnKeyboardMessage(DWORD key, WORD repeats, BYTE scanCode, BOOL isExtended, 
 	if (key < KEYS_SIZE)
 	{
 		keyStates[key].time = GetTickCount();
-		keyStates[key].isWithAlt = isWithAlt;
-		keyStates[key].wasDownBefore = wasDownBefore;
 		keyStates[key].isUpNow = isUpNow;
 		keyStates[key].initialized = TRUE;
 	}
@@ -236,20 +255,32 @@ void ResetKeyState(DWORD key)
 		memset(&keyStates[key], 0, sizeof(keyStates[0]));
 }
 
-struct ApocalypseHorseEntry
-{
-	string name;
-	vector<DWORD> models;
-	vector<string> requiredNames;
+enum class ApocalypseLook { Death, Famine, Pestilence, War };
+struct CoatSet;
+static void LoadApocalypseHorses(const string &iniPath);
 
-	bool MatchesModel(DWORD modelHash) const
+static constexpr int kCourageAttribute = 3;
+static constexpr int kTargetCourage = 9;
+
+static void UpdateHorseCourage(Ped horse, int &originalBase, bool restore)
+{
+	if (restore)
 	{
-		for (DWORD model : models)
-			if (model == modelHash) return true;
-		return false;
+		if (originalBase >= 0) ATTRIBUTE::_0x5DA12E025D47D4E5(horse, kCourageAttribute, originalBase);
+		return;
 	}
-};
-static vector<ApocalypseHorseEntry> g_apocalypseHorses;
+	const int courage = (int)ATTRIBUTE::_0xA4C8E23E29040DE0(horse, kCourageAttribute);
+	if (courage > 0 && courage != kTargetCourage && (courage < kTargetCourage || originalBase >= 0))
+	{
+		const int base = (int)ATTRIBUTE::_0x147149F2E909323C(horse, kCourageAttribute);
+		if (base > 0 && base <= courage && base + kTargetCourage >= courage)
+		{
+			if (originalBase < 0) originalBase = base;
+			const int adjusted = (std::max)(originalBase, base + kTargetCourage - courage);
+			if (adjusted != base) ATTRIBUTE::_0x5DA12E025D47D4E5(horse, kCourageAttribute, adjusted);
+		}
+	}
+}
 
 struct PerfectHorseOriginalStats
 {
@@ -257,6 +288,7 @@ struct PerfectHorseOriginalStats
 	DWORD model;
 	int baseRanks[4];
 	int bonusRanks[4];
+	int courageBase;
 };
 static vector<PerfectHorseOriginalStats> g_perfectHorseOriginalStats;
 
@@ -269,6 +301,8 @@ struct HorseEntry
 	string displayName;
 	string priceDisplay;
 	int gender = -1;
+	bool braithwaite = false;
+	uint32_t fenceBreed = 0;
 };
 
 struct StableZone
@@ -327,10 +361,16 @@ struct MarkerEntry
 	int sprite = 0;
 	enum class TrophyHint { Item, RandomLoot, BothEarrings, Mail, Treasure };
 	TrophyHint trophyHint = TrophyHint::Item;
-	int trophy = -1, rival = -1, horse = -1, legend = -1;
+	int trophy = -1, racePoint = -1, horse = -1, legend = -1;
+	Hash overlay = 0, currentOverlay = 0;
 	int earringSite = -1;
+	int pamphlet = -1;
+	int hideout = -1, treasure = -1;
+	bool laramie = false;
+	uint32_t dreamcatcherBit = 0;
 	vector<Hash> requiredItems;
 	bool escort = false;
+	bool inspected = false;
 	int currentSprite = 0;
 	Blip blip = 0;
 	Ped target = 0;
@@ -351,9 +391,12 @@ namespace WorldMarkers
 	static SRWLOCK markerLock = SRWLOCK_INIT;
 	static volatile LONG pending = 0;
 	static void Reset(bool newSession = false);
+	static string Label(const string &key, const string &fallback);
+	static int StoryMissionState(int table, int index);
 	static void AddMarker(MarkerEntry &m, const string &items);
 	static void AddEncounters();
 	static void AddTrinkets(const string &path);
+	static void AddCollectibles();
 	static void AddHorseSpawnpoints();
 	static void AddHunts();
 	static void Tick();
@@ -440,8 +483,8 @@ static bool ClearHorsesNearPoint(float x, float y, float radius)
 	return true;
 }
 
-static const ApocalypseHorseEntry *FindApocalypseHorse(Ped horse, DWORD *resolvedModel = nullptr,
-	DWORD *visibleModelOut = nullptr);
+static const CoatSet *FindApocalypseHorse(Ped horse, DWORD *resolvedModel = nullptr,
+	DWORD *visibleModelOut = nullptr, ApocalypseLook *look = nullptr);
 static string TrimText(const char *text);
 static string LocalizedBreedName(const string &suffix);
 static string LocalizedGenderName(const string &genderKey);
@@ -462,6 +505,7 @@ static void RestorePerfectHorseStats(Ped horse)
 				ATTRIBUTE::_0x5DA12E025D47D4E5(horse, attributes[j], g_perfectHorseOriginalStats[i].baseRanks[j]);
 				ATTRIBUTE::_0x920F9488BD115EFB(horse, attributes[j], g_perfectHorseOriginalStats[i].bonusRanks[j]);
 			}
+			UpdateHorseCourage(horse, g_perfectHorseOriginalStats[i].courageBase, true);
 		}
 
 		g_perfectHorseOriginalStats.erase(g_perfectHorseOriginalStats.begin() + i);
@@ -479,20 +523,22 @@ static bool ApplyPerfectHorseStats(Ped horse)
 	}
 
 	const int attributes[] = { 0, 1, 5, 6 };
-	bool hasOriginalStats = false;
+	PerfectHorseOriginalStats *saved = nullptr;
 	for (size_t i = 0; i < g_perfectHorseOriginalStats.size(); i++)
 	{
 		if (g_perfectHorseOriginalStats[i].horse == horse)
 		{
-			hasOriginalStats = g_perfectHorseOriginalStats[i].model == model;
-			if (!hasOriginalStats) RestorePerfectHorseStats(horse);
+			if (g_perfectHorseOriginalStats[i].model == model) saved = &g_perfectHorseOriginalStats[i];
+			else RestorePerfectHorseStats(horse);
 			break;
 		}
 	}
 
-	if (!hasOriginalStats)
+	const bool hasOriginalStats = saved != nullptr;
+	if (!saved)
 	{
 		PerfectHorseOriginalStats originalStats;
+		originalStats.courageBase = -1;
 		originalStats.horse = horse;
 		originalStats.model = model;
 		for (int i = 0; i < 4; i++)
@@ -501,7 +547,10 @@ static bool ApplyPerfectHorseStats(Ped horse)
 			originalStats.bonusRanks[i] = (int)ATTRIBUTE::_0x0EFA71F4B4330E04(horse, attributes[i]);
 		}
 		g_perfectHorseOriginalStats.push_back(originalStats);
+		saved = &g_perfectHorseOriginalStats.back();
 	}
+
+	UpdateHorseCourage(horse, saved->courageBase, false);
 
 	int bonding = (int)ATTRIBUTE::_0xA4C8E23E29040DE0(horse, 7);
 	if (bonding < 1) bonding = 1;
@@ -688,6 +737,11 @@ static int GetStableAtPlayerPos()
 	for (int i = 0; i < (int)g_stables.size(); i++)
 	{
 		auto &z = g_stables[i];
+		if (i == HorseFence::stableIndex)
+		{
+			if (!z.horses.empty() && HorseFence::CanTrade()) return i;
+			continue;
+		}
 		if (z.isNpcMode)
 		{
 			if (z.hasZonePos)
@@ -723,11 +777,6 @@ static int GetStableAtPlayerPos()
 	}
 	return -1;
 }
-
-extern float MenuItemTitle_lineWidth;
-extern float MenuItemDefault_lineWidth;
-extern float MenuBase_menuTop;
-extern float MenuBase_menuLeft;
 
 float MenuItemTitle_lineWidth  = 0.32f;
 float MenuItemDefault_lineWidth = 0.32f;
@@ -810,57 +859,7 @@ static void LoadKeysFromIni(const string &iniPath)
 	g_blanketRemover = GetPrivateProfileIntA("Config", "Blanket_Remover", 0, iniPath.c_str());
 
 	g_autoRename = GetPrivateProfileIntA("Config", "AutoRename", 0, iniPath.c_str());
-	g_apocalypseVisuals = GetPrivateProfileIntA("ApocalypseHorses", "CustomVisuals", 1, iniPath.c_str());
-	g_apocalypseHorses.clear();
-
-	static const struct
-	{
-		const char *name;
-		DWORD models[7];
-		const char *nicknames[4];
-	} apocalypseHorses[] = {
-		{ "Death", { 0xE7F3880C, 0x7E4DF66E }, { "Death", "Death Horse", "Morte" } },
-		{ "Famine", { 0xB57D0193, 0x9FA968B5, 0x88D6A59E, 0xF1430568, 0x3C0E4E87, 0x88828382, 0x2FD9844A }, { "Famine", "Famine Horse", "Fome" } },
-		{ "Pestilence", { 0xC8DA3400, 0xF867D7E4 }, { "Pestilence", "Pestilence Horse", "Peste" } },
-		{ "War", { 0xA52D4FC0, 0x9B099788 }, { "War", "War Horse", "Guerra" } },
-	};
-
-	for (const auto &horse : apocalypseHorses)
-	{
-		string horseKey = string(horse.name) + "Horse";
-		char modelBuf[2048];
-		GetPrivateProfileStringA("ApocalypseHorses", horseKey.c_str(), "*", modelBuf, sizeof(modelBuf), iniPath.c_str());
-
-		ApocalypseHorseEntry entry;
-		entry.name = horse.name;
-		if (strcmp(modelBuf, "*") == 0)
-		{
-			for (DWORD model : horse.models)
-				if (model != 0) entry.models.push_back(model);
-		}
-		else
-		{
-			stringstream modelStream(modelBuf);
-			string modelToken;
-			while (getline(modelStream, modelToken, '|'))
-			{
-				string modelStr = Trim(modelToken);
-				size_t colon = modelStr.find(':');
-				if (colon == string::npos || Trim(modelStr.substr(colon + 1)) != "1") continue;
-
-				string hashStr = Trim(modelStr.substr(0, colon));
-				char *end = nullptr;
-				DWORD model = (DWORD)strtoul(hashStr.c_str(), &end, 0);
-				if (model == 0 || *end != '\0' || entry.MatchesModel(model)) continue;
-				for (DWORD allowedModel : horse.models)
-					if (allowedModel == model) entry.models.push_back(model);
-			}
-		}
-
-		for (const char *nickname : horse.nicknames)
-			if (nickname) entry.requiredNames.push_back(nickname);
-		if (!entry.models.empty()) g_apocalypseHorses.push_back(entry);
-	}
+	LoadApocalypseHorses(iniPath);
 }
 
 struct BreedStat { string breed; int v[4]; };
@@ -1458,7 +1457,6 @@ static DWORD WINAPI Satchel_DiscoveryWorker(LPVOID context)
 	InterlockedExchange(&scan->done, 1);
 	Satchel_ReleaseScan(scan);
 	FreeLibraryAndExitThread(module, 0);
-	return 0;
 }
 
 static void Satchel_StartScan()
@@ -1893,12 +1891,18 @@ static void LoadConfig(bool newSession)
 	g_tailorUnlocker = GetPrivateProfileIntA("Config", "Tailor_Unlocker", 0, iniPath.c_str()) == 1;
 	g_functionalBandana = GetPrivateProfileIntA("Config", "Functional_Bandana", 0, iniPath.c_str()) == 1;
 	g_horseMangyBackup = GetPrivateProfileIntA("Config", "Horse_Mangy_Backup", 0, iniPath.c_str()) == 1;
+	Braithwaite::enabled = GetPrivateProfileIntA("Config", "Braithwaite_Horses", 0, iniPath.c_str()) == 1;
+	HorseFence::enabled = GetPrivateProfileIntA("Config", "Horse_Fence", 0, iniPath.c_str()) == 1;
 	g_stableUnlocker = GetPrivateProfileIntA("Config", "Stable_Unlocker", 0, iniPath.c_str()) == 1;
 	g_horseRaces = GetPrivateProfileIntA("Marker", "Random_Encounters|Horse_Race", 0, iniPath.c_str()) == 1;
 	g_escort = GetPrivateProfileIntA("Marker", "Random_Encounters|Escort", 0, iniPath.c_str()) == 1;
 	g_horseSpawnpoints = GetPrivateProfileIntA("Marker", "Horse_Spawnpoint", 0, iniPath.c_str()) == 1;
 	g_legendaryAnimals = GetPrivateProfileIntA("Marker", "Legendary_Animals", 0, iniPath.c_str()) == 1;
 	g_talismansTrinkets = GetPrivateProfileIntA("Marker", "Talismans_Trinkets", 0, iniPath.c_str()) == 1;
+	g_pamphlets = GetPrivateProfileIntA("Marker", "Pamphlets", 0, iniPath.c_str()) == 1;
+	g_dreamcatchers = GetPrivateProfileIntA("Marker", "Dreamcatchers", 0, iniPath.c_str()) == 1;
+	g_gangs = GetPrivateProfileIntA("Marker", "Gangs", 0, iniPath.c_str()) == 1;
+	g_treasureMaps = GetPrivateProfileIntA("Marker", "Treasure_Maps", 0, iniPath.c_str()) == 1;
 
 	if (GetFileAttributesA(iniPath.c_str()) == INVALID_FILE_ATTRIBUTES)
 		return;
@@ -1998,6 +2002,9 @@ static void LoadConfig(bool newSession)
 	}
 
 	g_stables.clear();
+	Braithwaite::shopModels.clear();
+	HorseFence::specialOffers.clear();
+	HorseFence::stableIndex = -1;
 	g_startSpawns.clear();
 	g_markerToggle = 0;
 
@@ -2019,18 +2026,37 @@ static void LoadConfig(bool newSession)
 		if (semicolon != string::npos)
 		{
 			string rawDisplayName = Trim(valueLine.substr(0, semicolon));
+			constexpr char placeholder[] = " (HORSE_GENDER_UNKNOWN)";
+			constexpr size_t suffix = sizeof(placeholder) - 1;
+			if (HorseFence::stableIndex >= 0 && currentStable == &g_stables[HorseFence::stableIndex] &&
+				rawDisplayName.size() > suffix && !_stricmp(rawDisplayName.c_str() + rawDisplayName.size() - suffix, placeholder))
+				rawDisplayName.resize(rawDisplayName.size() - suffix);
 
 			if (rawDisplayName.size() > 6 && rawDisplayName.compare(0, 6, "BREED_") == 0)
 			{
 				size_t parenOpen = rawDisplayName.find(" (");
+				if (HorseFence::stableIndex >= 0 && currentStable == &g_stables[HorseFence::stableIndex])
+				{
+					const string key = rawDisplayName.substr(0, parenOpen);
+					if (key.find('_', 6) == string::npos) entry.fenceBreed = Joaat(key.c_str());
+				}
 				size_t parenClose = rawDisplayName.find(')', parenOpen);
 				if (parenOpen != string::npos && parenClose != string::npos)
 				{
 					string breedKey = rawDisplayName.substr(6, parenOpen - 6);
 					string genderKey = rawDisplayName.substr(parenOpen + 2, parenClose - parenOpen - 2);
+					if (parenClose + 1 == rawDisplayName.size() && !_stricmp(genderKey.c_str(), "Braithwaite"))
+					{
+						if (!Braithwaite::enabled) return;
+						const auto model = Joaat(modelLine.c_str());
+						if (!STREAMING::IS_MODEL_IN_CDIMAGE(model) || !STREAMING::IS_MODEL_VALID(model) ||
+							!invoke<BOOL>(0x772A1969F649E902ull, model)) return;
+						Braithwaite::shopModels.insert(model);
+						entry.braithwaite = true;
+					}
 
 					string breedLocalized = LocalizedBreedName(breedKey);
-					string genderLocalized = LocalizedGenderName(genderKey);
+					string genderLocalized = entry.braithwaite ? "Braithwaite" : LocalizedGenderName(genderKey);
 
 					if (!breedLocalized.empty() && !genderLocalized.empty())
 					{
@@ -2135,6 +2161,21 @@ static void LoadConfig(bool newSession)
 			if (closeBracket == string::npos) continue;
 
 			string inner = Trim(line.substr(1, closeBracket - 1));
+			if (_stricmp(inner.c_str(), "Horse_Fence") == 0)
+			{
+				if (!HorseFence::enabled || HorseFence::stableIndex >= 0) continue;
+				HorseFence::stableIndex = int(g_stables.size());
+				g_stables.emplace_back();
+				currentStable = &g_stables.back();
+				currentStable->name = "BLIP_SHOP_HORSE_FENCING";
+				currentStable->isNpcMode = true;
+				currentStable->modelHash = HorseFence::clayModel;
+				currentStable->hasSpawnPos = true;
+				currentStable->spawnX = 722.0f;
+				currentStable->spawnY = -831.0f;
+				currentStable->spawnZ = 50.0f;
+				continue;
+			}
 
 			size_t eqPos = inner.find('=');
 
@@ -2396,7 +2437,11 @@ static void LoadConfig(bool newSession)
 				continue;
 			}
 
-			if (_stricmp(name.c_str(), "Talismans_Trinkets") == 0 ||
+			if (_stricmp(name.c_str(), "Pamphlets") == 0 ||
+				_stricmp(name.c_str(), "Gangs") == 0 ||
+				_stricmp(name.c_str(), "Treasure_Maps") == 0 ||
+				_stricmp(name.c_str(), "Dreamcatchers") == 0 ||
+				_stricmp(name.c_str(), "Talismans_Trinkets") == 0 ||
 				_stricmp(name.c_str(), "Random_Encounters|Horse_Race") == 0 ||
 				_stricmp(name.c_str(), "Random_Encounters|Escort") == 0 ||
 				_stricmp(name.c_str(), "Horse_Spawnpoint") == 0 ||
@@ -2446,10 +2491,12 @@ static void LoadConfig(bool newSession)
 	}
 
 	file.close();
+	HorseFence::Configure();
 	WorldMarkers::AddEncounters();
 	if (g_talismansTrinkets) WorldMarkers::AddTrinkets(iniPath);
 	if (g_horseSpawnpoints) WorldMarkers::AddHorseSpawnpoints();
 	if (g_legendaryAnimals) WorldMarkers::AddHunts();
+	WorldMarkers::AddCollectibles();
 }
 
 void DrawText(float x, float y, char *str);
@@ -2509,7 +2556,6 @@ public:
 const float
 	MenuItemTitle_lineHeight = 0.06f,
 	MenuItemTitle_textLeft	 = 0.01f;
-extern float MenuItemTitle_lineWidth;
 
 const ColorRgba
 	MenuItemTitle_colorRect { 0, 0, 0, 255 },
@@ -2531,7 +2577,6 @@ public:
 const float
 	MenuItemDefault_lineHeight	= 0.05f,
 	MenuItemDefault_textLeft	= 0.01f;
-extern float MenuItemDefault_lineWidth;
 
 const ColorRgba
 	MenuItemDefault_colorRect			{ 60, 60, 60, 180 },
@@ -2555,8 +2600,6 @@ public:
 const int
 	MenuBase_linesPerScreen = 10;
 
-extern float MenuBase_menuTop;
-extern float MenuBase_menuLeft;
 const float MenuBase_lineOverlap = 1.0f / 40.0f;
 
 class MenuBase
@@ -2580,7 +2623,6 @@ public:
 			delete item;
 	}
 	void AddItem(MenuItemBase *item) { item->SetMenu(this); m_items.push_back(item); }
-	int GetActiveItemIndex() const { return m_activeItemIndex; }
 	void OnDraw();
 	int OnInput();
 	void SetController(MenuController *controller) { m_controller = controller; }
@@ -2591,15 +2633,6 @@ struct MenuInputButtonState
 {
 	bool a, b, up, down, l, r;
 };
-
-extern int g_menuToggle;
-extern int g_selectKey;
-extern int g_backKey;
-extern int g_upKey;
-extern int g_downKey;
-extern int g_rightKey;
-extern int g_leftKey;
-extern std::vector<int> g_menuExitKeys;
 
 class MenuInput
 {
@@ -2806,6 +2839,24 @@ static bool ShopHorseExists(const ShopHorse &horse)
 		ENTITY::GET_ENTITY_MODEL(horse.ped) == horse.model;
 }
 
+static bool ShopMountRegistered(const ShopHorse &horse);
+
+static void ShopGrantBond(const ShopHorse &horse)
+{
+	constexpr int bonding = 7;
+	const Ped ped = horse.ped;
+	int rank = int(ATTRIBUTE::_0xA4C8E23E29040DE0(ped, bonding));
+	if (rank < 1 || int(ATTRIBUTE::_0x219DA04BAA9CB065(ped, bonding)) < 1)
+	{
+		const int required = int(ATTRIBUTE::_0x94A7F191DB49A44D(horse.model, bonding, 1));
+		const int points = int(ATTRIBUTE::_0x219DA04BAA9CB065(ped, bonding));
+		if (points < required || points < 1)
+			ATTRIBUTE::_0x09A59688C26D88DF(ped, bonding, required > 0 ? required : 1);
+		rank = int(ATTRIBUTE::_0xA4C8E23E29040DE0(ped, bonding));
+	}
+	if (rank >= 1 && rank <= 4) PED::_0xA69899995997A63B(ped, rank);
+}
+
 static void ShopHorses_Tick()
 {
 	if (g_shopHorses.empty()) return;
@@ -2829,13 +2880,19 @@ static void ShopHorses_Tick()
 		{
 			const Vector3 here = ENTITY::GET_ENTITY_COORDS(horse.ped, TRUE, TRUE);
 			const float dx = pos.x - here.x, dy = pos.y - here.y;
-			if (mount != horse.ped && !ENTITY::IS_ENTITY_DEAD(horse.ped) && dx * dx + dy * dy < 10000.0f)
+			if (!ENTITY::IS_ENTITY_DEAD(horse.ped) && dx * dx + dy * dy < 10000.0f)
 			{
-				++i;
-				continue;
+				if (mount != horse.ped || !ShopMountRegistered(horse))
+				{
+					++i;
+					continue;
+				}
 			}
-			Ped release = horse.ped;
-			ENTITY::SET_PED_AS_NO_LONGER_NEEDED(&release);
+			else
+			{
+				Ped release = horse.ped;
+				ENTITY::SET_PED_AS_NO_LONGER_NEEDED(&release);
+			}
 		}
 		g_shopHorses.erase(g_shopHorses.begin() + i);
 	}
@@ -2859,22 +2916,48 @@ class MenuItemHorseSpawn : public MenuItemDefault
 	float m_spawnX, m_spawnY, m_spawnZ;
 	bool m_hasSpawnPos;
 	int m_gender;
+	bool m_braithwaite;
+	int m_offer;
+	int m_shownGender = -1;
+	string m_stockLabel;
 
-	virtual void OnDraw(float lineTop, float lineLeft, bool active)
+	bool IsSelectable() override
 	{
+		if (m_offer >= 0) return HorseFence::StockGender(m_offer) >= 0;
+		return !m_braithwaite || g_activeStableIndex < 0 || g_activeStableIndex != HorseFence::stableIndex ||
+			HorseFence::ClivePresent();
+	}
+
+	void OnDraw(float lineTop, float lineLeft, bool active) override
+	{
+		const int gender = m_offer < 0 ? -1 : HorseFence::StockGender(m_offer);
+		const bool available = m_offer < 0 ? IsSelectable() : gender >= 0;
+		if (gender != m_shownGender && m_gender == -2)
+		{
+			m_shownGender = gender;
+			m_stockLabel.clear();
+			if (gender >= 0)
+			{
+				const string label = LocalizedGenderName(gender ? "HORSE_GENDER_MALE" : "HORSE_GENDER_FEMALE");
+				if (!label.empty()) m_stockLabel = m_displayName + " (" + label + ")";
+			}
+		}
+		active = active && available;
 		ColorRgba rectColor = active ? GetColorRectActive() : GetColorRect();
 		float lw = GetLineWidth();
 		float lh = GetLineHeight();
 		DrawRect(lineLeft, lineTop, lw, lh, rectColor.r, rectColor.g, rectColor.b, rectColor.a);
 
 		ColorRgba textColor = active ? GetColorTextActive() : GetColorText();
+		if (!available) textColor = ColorRgba{255, 0, 0, 255};
 		float textY = lineTop + lh / 4.5f;
 
 		UI::SET_TEXT_SCALE(0.0, 0.28f);
 		UI::SET_TEXT_COLOR_RGBA(textColor.r, textColor.g, textColor.b, textColor.a);
 		UI::SET_TEXT_DROPSHADOW(0, 0, 0, 0, 0);
 		UI::SET_TEXT_CENTRE(0);
-		DrawText(lineLeft + 0.015f, textY, const_cast<char *>(m_displayName.c_str()));
+		const string &name = m_stockLabel.empty() ? m_displayName : m_stockLabel;
+		DrawText(lineLeft + 0.015f, textY, const_cast<char *>(name.c_str()));
 
 		UI::SET_TEXT_SCALE(0.0, 0.28f);
 		UI::SET_TEXT_COLOR_RGBA(textColor.r, textColor.g, textColor.b, textColor.a);
@@ -2883,9 +2966,11 @@ class MenuItemHorseSpawn : public MenuItemDefault
 		DrawText(lineLeft + lw - 0.025f, textY, const_cast<char *>(m_priceDisplay.c_str()));
 	}
 
-	virtual void OnSelect()
+	void OnSelect() override
 	{
 		if (!ShopCanAfford(m_price)) return;
+		const bool clay = g_activeStableIndex >= 0 && g_activeStableIndex == HorseFence::stableIndex;
+		if (clay && (!HorseFence::CanTrade(m_braithwaite) || PED::IS_ANY_PED_NEAR_POINT(m_spawnX, m_spawnY, m_spawnZ, 1.5f))) return;
 
 		Ped playerPed = PLAYER::PLAYER_PED_ID();
 		if (!ENTITY::DOES_ENTITY_EXIST(playerPed))
@@ -2895,15 +2980,17 @@ class MenuItemHorseSpawn : public MenuItemDefault
 		}
 
 		DWORD model = GAMEPLAY::GET_HASH_KEY(const_cast<char *>(m_model.c_str()));
+		const Ped stock = m_offer < 0 ? 0 : HorseFence::StockPed(m_offer, model);
+		if (m_offer >= 0 && (!clay || !stock)) return;
 		if (!STREAMING::IS_MODEL_IN_CDIMAGE(model) || !STREAMING::IS_MODEL_VALID(model))
 		{
 			SetStatusText("Invalid model: " + m_model);
 			return;
 		}
 
-		STREAMING::REQUEST_MODEL(model, FALSE);
+		if (!stock) STREAMING::REQUEST_MODEL(model, FALSE);
 		int tries = 0;
-		while (!STREAMING::HAS_MODEL_LOADED(model))
+		while (!stock && !STREAMING::HAS_MODEL_LOADED(model))
 		{
 			WaitAndDraw(0);
 			tries++;
@@ -2924,22 +3011,35 @@ class MenuItemHorseSpawn : public MenuItemDefault
 
 		if (!ShopCanAfford(m_price))
 		{
-			STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED(model);
+			if (!stock) STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED(model);
 			return;
 		}
 		STREAMING::REQUEST_COLLISION_AT_COORD(coords.x, coords.y, coords.z);
 		if (auto ctrl = GetMenu()->GetController()) ctrl->PopMenu();
 
 		ShopHorse delivery = {0, model};
+		Vector3 origin = {};
 		bool paymentAttempted = false, paid = false;
-		FadeAndSpawn([this, model, &coords, &delivery]()
+		FadeAndSpawn([&]()
 		{
-			if (!ShopCanAfford(m_price)) return;
-			if (m_hasSpawnPos)
-				ClearHorsesNearPoint(coords.x, coords.y, 2.0f);
+			if (!ShopCanAfford(m_price) || (clay && !HorseFence::CanTrade(m_braithwaite))) return;
 			float groundZ = 0.0f;
 			if (GAMEPLAY::GET_GROUND_Z_FOR_3D_COORD(coords.x, coords.y, coords.z + 1.0f, &groundZ, TRUE))
 				coords.z = groundZ;
+			if (clay && PED::IS_ANY_PED_NEAR_POINT(coords.x, coords.y, coords.z, 1.5f)) return;
+			if (stock)
+			{
+				if (HorseFence::StockPed(m_offer, model) != stock) return;
+				origin = ENTITY::GET_ENTITY_COORDS(stock, TRUE, TRUE);
+				delivery.ped = stock;
+				AI::CLEAR_PED_TASKS(stock, TRUE, FALSE);
+				ENTITY::SET_ENTITY_COORDS(stock, coords.x, coords.y, coords.z, FALSE, FALSE, FALSE, FALSE);
+				ENTITY::_0x9587913B9E772D29(stock, TRUE);
+				AI::TASK_STAND_STILL(stock, 60000);
+				return;
+			}
+			if (m_hasSpawnPos && !clay)
+				ClearHorsesNearPoint(coords.x, coords.y, 2.0f);
 
 			Ped horse = PED::CREATE_PED(model, coords.x, coords.y, coords.z,
 				static_cast<float>(rand() % 360), FALSE, TRUE, FALSE, FALSE);
@@ -2950,6 +3050,8 @@ class MenuItemHorseSpawn : public MenuItemDefault
 				PED::SET_PED_VISIBLE(horse, TRUE);
 				ENTITY::SET_ENTITY_VISIBLE(horse, TRUE);
 				ENTITY::_0x9587913B9E772D29(horse, TRUE);
+				if (m_braithwaite && Braithwaite::enabled)
+					invoke<Void>(0x1902C4CFCC5BE57Cull, horse, Braithwaite::brand);
 				int genderToApply = m_gender;
 				if (genderToApply == -2)
 					genderToApply = (int)(GetTickCount64() & 1);
@@ -2963,34 +3065,48 @@ class MenuItemHorseSpawn : public MenuItemDefault
 			}
 		}, [&]()
 		{
-			if (!ShopHorseDelivered(delivery, coords)) return;
+			if (!ShopHorseDelivered(delivery, coords) || (clay && !HorseFence::CanTrade(m_braithwaite))) return;
 			paymentAttempted = true;
 			paid = ShopTakePayment(m_price);
 		});
-		STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED(model);
+		if (!stock) STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED(model);
 
 		const bool delivered = ShopHorseDelivered(delivery, coords);
-		if (delivered && !paymentAttempted)
+		if (delivered && !paymentAttempted && (!clay || HorseFence::CanTrade(m_braithwaite)))
 			paid = ShopTakePayment(m_price);
 		if (delivered && paid)
 		{
+			PED::_0xBCC76708E5677E1D(delivery.ped, FALSE);
+			PED::_0x931B241409216C1F(playerPed, delivery.ped, FALSE);
+			ANIMALTUNING::_0xAEB97D84CDF3C00B(delivery.ped, FALSE);
+			if (stock) HorseFence::Sold(m_offer, stock);
+			ShopGrantBond(delivery);
+			if (stock) ApplyPerfectHorseStats(stock);
 			g_shopHorses.push_back(delivery);
+			if (m_braithwaite && Braithwaite::enabled) Braithwaite::Track(delivery.ped, model, true);
 			return;
 		}
 		if (paid && m_price > 0)
 			invoke<BOOL>(0xBC3422DC91667621ull, m_price, Joaat("ADD_REASON_DEFAULT"));
-		if (ShopHorseExists(delivery) && PED::GET_MOUNT(playerPed) != delivery.ped)
-			PED::DELETE_PED(&delivery.ped);
+		if (!ShopHorseExists(delivery) || PED::GET_MOUNT(playerPed) == delivery.ped) return;
+		if (!stock) PED::DELETE_PED(&delivery.ped);
+		else if (!PED::IS_PED_DEAD_OR_DYING(stock, TRUE) && !invoke<Ped>(0xB676EFDA03DADA52ull, stock, FALSE))
+		{
+			AI::CLEAR_PED_TASKS(stock, TRUE, FALSE);
+			ENTITY::SET_ENTITY_COORDS(stock, origin.x, origin.y, origin.z, FALSE, FALSE, FALSE, FALSE);
+			ENTITY::_0x9587913B9E772D29(stock, TRUE);
+		}
 	}
 
 public:
 	MenuItemHorseSpawn(string caption, string model, int price,
 		string displayName, string priceDisplay, int gender = -1,
-		float spawnX = 0, float spawnY = 0, float spawnZ = 0, bool hasSpawnPos = false)
+		float spawnX = 0, float spawnY = 0, float spawnZ = 0, bool hasSpawnPos = false, bool braithwaite = false,
+		int offer = -1)
 		: MenuItemDefault(caption),
 			m_model(model), m_price(price), m_displayName(displayName), m_priceDisplay(priceDisplay),
-			m_gender(gender),
-			m_spawnX(spawnX), m_spawnY(spawnY), m_spawnZ(spawnZ), m_hasSpawnPos(hasSpawnPos) {}
+			m_spawnX(spawnX), m_spawnY(spawnY), m_spawnZ(spawnZ), m_hasSpawnPos(hasSpawnPos),
+			m_gender(gender), m_braithwaite(braithwaite), m_offer(offer) {}
 };
 
 static bool g_menuWidthCalculated = false;
@@ -3169,6 +3285,8 @@ static void CalculateMenuWidth()
 			size_t total = g_stables[s].horses[i].displayName.length()
 				+ g_stables[s].horses[i].priceDisplay.length()
 				+ 2;
+			if (int(s) == HorseFence::stableIndex && !g_stables[s].horses[i].braithwaite &&
+				g_stables[s].horses[i].gender == -2) total += 10;
 			if (total > maxNameLen) maxNameLen = total;
 		}
 	}
@@ -3191,6 +3309,57 @@ static void CalculateMenuWidth()
 	g_menuWidthCalculated = true;
 }
 
+static string StableTitle(const string &name)
+{
+	const string key = name.size() >= 2 && name.front() == '"' && name.back() == '"'
+		? Trim(name.substr(1, name.size() - 2)) : name;
+	if (key.empty() || key.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") != string::npos)
+		return name;
+	return WorldMarkers::Label(key, name);
+}
+
+static wstring HorseFenceSortName(const string &name)
+{
+	if (name.empty()) return {};
+	const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.c_str(), -1, nullptr, 0);
+	if (length <= 1) return wstring(name.begin(), name.end());
+	wstring wide(length, L'\0');
+	MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.c_str(), -1, &wide[0], length);
+	wide.pop_back();
+	return wide;
+}
+
+static vector<size_t> HorseMenuOrder(const vector<HorseEntry> &offers, bool fence)
+{
+	vector<size_t> order;
+	order.reserve(offers.size());
+	for (size_t i = 0; i < offers.size(); ++i)
+	{
+		if (fence && offers[i].braithwaite && offers[i].fenceBreed)
+		{
+			const auto group = HorseFence::specialOffers.find(offers[i].fenceBreed);
+			if (group != HorseFence::specialOffers.end() && group->second.front() != i) continue;
+		}
+		order.push_back(i);
+	}
+	if (!fence || order.size() < 2) return order;
+	static const wchar_t *const locales[] = {
+		L"en-US", L"fr-FR", L"de-DE", L"it-IT", L"es-ES", L"pt-BR", L"pl-PL",
+		L"ru-RU", L"ko-KR", L"zh-TW", L"ja-JP", L"es-MX", L"zh-CN"
+	};
+	const unsigned language = LANGUAGE::_GET_CURRENT_LANGUAGE_ID();
+	const wchar_t *locale = language < _countof(locales) ? locales[language] : LOCALE_NAME_INVARIANT;
+	vector<wstring> names;
+	names.reserve(offers.size());
+	for (const auto &horse : offers) names.push_back(HorseFenceSortName(horse.displayName));
+	stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+		const int result = CompareStringEx(locale, NORM_IGNORECASE, names[a].c_str(), -1,
+			names[b].c_str(), -1, nullptr, nullptr, 0);
+		return result ? result == CSTR_LESS_THAN : names[a] < names[b];
+	});
+	return order;
+}
+
 static MenuBase *CreateHorseMenu(MenuController *controller, int stableIdx)
 {
 	if (stableIdx < 0 || stableIdx >= (int)g_stables.size())
@@ -3200,14 +3369,15 @@ static MenuBase *CreateHorseMenu(MenuController *controller, int stableIdx)
 		CalculateMenuWidth();
 
 	auto &stable = g_stables[stableIdx];
-	auto menu = new MenuBase(new MenuItemHorseRustlerTitle(stable.name));
+	auto menu = new MenuBase(new MenuItemHorseRustlerTitle(StableTitle(stable.name)));
 	controller->RegisterMenu(menu);
 
-	for (size_t i = 0; i < stable.horses.size(); i++)
+	for (size_t i : HorseMenuOrder(stable.horses, stableIdx == HorseFence::stableIndex))
 	{
 		auto &h = stable.horses[i];
 		menu->AddItem(new MenuItemHorseSpawn("", h.model, h.price, h.displayName, h.priceDisplay, h.gender,
-			stable.spawnX, stable.spawnY, stable.spawnZ, stable.hasSpawnPos));
+			stable.spawnX, stable.spawnY, stable.spawnZ, stable.hasSpawnPos, h.braithwaite,
+			stableIdx == HorseFence::stableIndex && !h.braithwaite ? int(i) : -1));
 	}
 
 	return menu;
@@ -3563,6 +3733,7 @@ static PhraseAction ReadPhraseKeyboard(PhraseKeyboard keyboard)
 void main()
 {
 	LoadConfig(true);
+	Braithwaite::Reset();
 	MangyBackup::Begin();
 
 	OnlineHorses_Init();
@@ -4034,8 +4205,10 @@ void main()
 
 		StableShopFrame stable;
 		OnlineHorses_Tick(stable);
+		Braithwaite::Tick(stable);
 		BlanketRemover_Tick();
 		StoryHorseRename_Tick();
+		HorseFence::Tick();
 		Satchel_Tick(stable);
 		Gunsmith::Tick();
 		Tailor::Tick();
@@ -5076,7 +5249,6 @@ void SniperHook_Shutdown()
 	g_GetNativeHandler = nullptr;
 }
 
-#include <cstdint>
 #include <cstdio>
 #include <cctype>
 
@@ -5147,7 +5319,15 @@ namespace HorseRaceProgress
 	};
 	static_assert(_countof(riderAtPoint) == _countof(points), "Race point count mismatch");
 
-	static bool Read(Results &result)
+	static constexpr uint32_t Sites(int rival)
+	{
+		uint32_t mask = 0;
+		for (int i = 0; i < int(_countof(points)); ++i)
+			if (riderAtPoint[i] == rival) mask |= 1u << i;
+		return mask;
+	}
+
+	static bool Read(Results &result, Results *refusals = nullptr)
 	{
 		constexpr int history = 17504 + 1003;
 		static uint64_t records[180][6];
@@ -5163,6 +5343,7 @@ namespace HorseRaceProgress
 			{
 				if (static_cast<uint32_t>(records[row][0]) != rivals[i].historyId) continue;
 				result[i] = static_cast<uint32_t>(records[row][1]);
+				if (refusals) (*refusals)[i] = static_cast<uint32_t>(records[row][2]);
 				break;
 			}
 		}
@@ -5185,8 +5366,12 @@ namespace RoadEncounters
 {
 	static constexpr int table = 1310750, coords = table + 13358, slots = table + 13321, pending = 1327479;
 	static constexpr int raceId = 27, escortId = 17, escortStart = 187, escortCount = 12;
-	static constexpr int escortBeforeStart = 9, escortEntry = table + 1 + escortId * 111;
-	static constexpr uint32_t escortBlock = 1u << 19;
+	static constexpr int escortBeforeStart = escortCount - 1, escortEntry = table + 1 + escortId * 111;
+	static constexpr int raceStart = 259, raceEntry = table + 1 + raceId * 111;
+	static constexpr int raceHistory = 17504 + 43 + raceId * 8;
+	static constexpr int32_t encounterDelay = 12 * 60 * 60;
+	static constexpr uint32_t naturalBlock = 1u << 19;
+	static bool raceBlocked = false;
 	static bool escortBlocked = false;
 	static constexpr uint32_t none = 0xFFFFFFFFu;
 
@@ -5214,24 +5399,50 @@ namespace RoadEncounters
 	{
 		if (!escortBlocked) return;
 		uint32_t flags;
-		if (EscortTableReady() && RdG(escortEntry + 1, flags) && (flags & escortBlock))
-			WrG(escortEntry + 1, flags & ~escortBlock);
+		if (EscortTableReady() && RdG(escortEntry + 1, flags) && (flags & naturalBlock))
+			WrG(escortEntry + 1, flags & ~naturalBlock);
 		escortBlocked = false;
 	}
 
 	static void BlockNaturalEscort()
 	{
 		uint32_t flags;
-		if (!RdG(escortEntry + 1, flags) || (flags & escortBlock)) return;
-		escortBlocked = WrG(escortEntry + 1, flags | escortBlock);
+		if (!RdG(escortEntry + 1, flags) || (flags & naturalBlock)) return;
+		escortBlocked = WrG(escortEntry + 1, flags | naturalBlock);
+	}
+
+	static bool RaceTableReady()
+	{
+		char name[sizeof("beat_horse_race")] = {};
+		return Matches(1572887 + 12, none) && Matches(table, 120) && Matches(coords, 892) &&
+			Matches(slots, 4) && Matches(raceEntry + 2, 3) && Matches(raceEntry + 37, _countof(HorseRaceProgress::points)) &&
+			Matches(raceEntry + 38, 8192) && Matches(raceEntry + 44, 0x430C0000u) && Matches(raceEntry + 62, 5400) &&
+			Satchel_Read(reinterpret_cast<uintptr_t>(getGlobalPtr(raceEntry + 40)), name, sizeof(name)) &&
+			memcmp(name, "beat_horse_race", sizeof(name)) == 0;
+	}
+
+	static void ReleaseRaceBlock()
+	{
+		if (!raceBlocked) return;
+		uint32_t flags;
+		if (RaceTableReady() && RdG(raceEntry + 1, flags) && (flags & naturalBlock))
+			WrG(raceEntry + 1, flags & ~naturalBlock);
+		raceBlocked = false;
+	}
+
+	static void BlockNaturalRace()
+	{
+		uint32_t flags;
+		if (!RdG(raceEntry + 1, flags) || (flags & naturalBlock)) return;
+		raceBlocked = WrG(raceEntry + 1, flags | naturalBlock);
 	}
 
 	static bool StartEnabled(int event)
 	{
 		uint32_t flags;
 		if (!RdG(table + 1 + event * 111 + 1, flags)) return false;
-		if (event == escortId && escortBlocked) flags &= ~escortBlock;
-		return !(flags & ((1u << 9) | (1u << 19)));
+		if ((event == escortId && escortBlocked) || (event == raceId && raceBlocked)) flags &= ~naturalBlock;
+		return !(flags & ((1u << 9) | naturalBlock));
 	}
 
 	struct EscortSites
@@ -5239,12 +5450,17 @@ namespace RoadEncounters
 		Vector3 points[escortCount] = {};
 		uint32_t used = none;
 
-		bool Available(int i) const
+		bool Valid(int i) const
 		{
-			if (i < 0 || i >= escortCount || (used & (1u << i))) return false;
+			if (i < 0 || i >= escortCount) return false;
 			const auto &p = points[i];
 			return fabsf(p.x) < 10000.0f && fabsf(p.y) < 10000.0f && fabsf(p.z) < 3000.0f &&
 				(fabsf(p.x) > 1.0f || fabsf(p.y) > 1.0f);
+		}
+
+		bool Available(int i) const
+		{
+			return Valid(i) && !(used & (1u << i));
 		}
 
 		bool Read()
@@ -5265,97 +5481,199 @@ namespace RoadEncounters
 
 	static constexpr float visitRadius2 = 33.0f * 33.0f;
 
-	struct Visit
+	static int ClockSeconds()
 	{
-		int point = -1;
-		uint32_t since = 0;
-		uint32_t skipped = 0;
+		const int day = TIME::GET_CLOCK_DAY_OF_WEEK(), hour = TIME::GET_CLOCK_HOURS();
+		const int minute = TIME::GET_CLOCK_MINUTES(), second = TIME::GET_CLOCK_SECONDS();
+		if (day < 0 || day >= 7 || hour < 0 || hour >= 24 || minute < 0 || minute >= 60 ||
+			second < 0 || second >= 60) return -1;
+		return day * 86400 + hour * 3600 + minute * 60 + second;
+	}
 
-		template<class Distance>
-		void Choose(int count, uint32_t allowed, uint32_t now, bool loading, Distance distance)
+	static int Elapsed(int start, int end)
+	{
+		if (start < 0 || end < 0) return 0;
+		int elapsed = end - start;
+		if (elapsed < -5 * 86400) elapsed += 7 * 86400;
+		return (std::max)(0, elapsed);
+	}
+
+	struct Route
+	{
+		int order[escortCount] = {};
+		int count = 0, step = 0;
+		bool available = false, waiting = false;
+		uint32_t since = 0;
+
+		int Point() const { return step < count ? order[step] : -1; }
+		int Target() const { return available ? Point() : -1; }
+		bool Final() const { return available && step + 1 == count; }
+
+		template<class Location>
+		void Plan(Vector3 pos, uint32_t remaining, uint32_t eligible, Location location, int departing = -1)
 		{
-			if (point >= 0 && since && (allowed & (1u << point)))
+			while (remaining && count < escortCount)
 			{
-				if (now - since < (loading ? 15000u : 5000u)) return;
-				skipped |= 1u << point;
+				uint32_t candidates = remaining;
+				const uint32_t last = remaining & eligible;
+				if (last && !(last & (last - 1)) && remaining != last) candidates &= ~last;
+				if (!count && departing >= 0 && (candidates & (candidates - 1))) candidates &= ~(1u << departing);
+				int best = -1;
+				float shortest = 1.0e10f;
+				for (int i = 0; i < escortCount; ++i)
+				{
+					if (!(candidates & (1u << i))) continue;
+					const auto &p = location(i);
+					const float d2 = Distance2(pos, p.x, p.y);
+					if (d2 < shortest) { shortest = d2; best = i; }
+				}
+				if (best < 0) { count = 0; return; }
+				order[count++] = best;
+				remaining &= ~(1u << best);
+				pos = location(best);
 			}
-			since = 0;
-			point = -1;
-			allowed &= ~skipped;
-			float best = 1.0e10f;
-			for (int i = 0; i < count; ++i)
+		}
+
+		void Visit(float distance2, uint32_t now)
+		{
+			if (!available || step + 1 >= count) return;
+			if (!waiting)
 			{
-				if (!(allowed & (1u << i))) continue;
-				const float d2 = distance(i);
-				if (d2 < best) { point = i; best = d2; }
+				if (distance2 > visitRadius2) return;
+				waiting = true;
+				since = now;
 			}
-			if (point >= 0 && best <= visitRadius2) since = now;
+			if (now - since < 5000u) return;
+			waiting = false;
+			++step;
 		}
 	};
 
-	struct EscortVisit : Visit
+	struct EscortVisit : Route
 	{
-		bool found = false;
+		bool encountered = false, responded = false;
 		uint32_t lastRequest = 0;
-		Vector3 reserved = {};
+		Vector3 origin = {};
+		int departing = -1, cooldown = -1;
 
-		int MissCount() const
+		bool Cooling() const { return cooldown >= 0; }
+		bool Ready() const { return Final() && !encountered && !Cooling(); }
+
+		void Finish()
 		{
-			int count = 0;
-			for (uint32_t sites = skipped; sites; sites &= sites - 1) ++count;
-			return count;
-		}
-
-		bool Tenth() const
-		{
-			return !found && point >= 0 && point < escortCount && !(skipped & (1u << point)) &&
-				MissCount() == escortBeforeStart;
-		}
-
-		int departing = -1;
-
-		void Restart()
-		{
-			const int lastSite = point;
+			const int lastSite = Point();
+			const bool ignored = encountered && !responded;
 			*this = {};
 			departing = lastSite;
+			if (ignored) cooldown = ClockSeconds();
 		}
+
+		void UpdateCooldown()
+		{
+			if (Cooling() && Elapsed(cooldown, ClockSeconds()) >= encounterDelay) cooldown = -1;
+		}
+	};
+
+	struct RaceRoute : Route
+	{
+		bool reachedFinal = false;
+
+		int Number(int site) const
+		{
+			if (available)
+				for (int i = step; i < count; ++i)
+					if (order[i] == site) return i + 1;
+			return 0;
+		}
+
+		void Update(const Vector3 &pos, uint32_t sites, uint32_t now)
+		{
+			using namespace HorseRaceProgress;
+			static_assert(_countof(points) <= _countof(order), "Race route capacity");
+			available = sites != 0;
+			if (!available || Final()) return;
+			if (!count)
+				for (int i = 0; i < int(_countof(points)); ++i)
+					if (sites & (1u << i)) order[count++] = i;
+
+			float distance[_countof(points)];
+			for (int i = step; i < count; ++i)
+			{
+				const int site = order[i];
+				distance[site] = Distance2(pos, points[site][0], points[site][1]);
+			}
+			const int first = step + (waiting ? 1 : 0);
+			for (int i = first + 1; i < count; ++i)
+			{
+				const int site = order[i];
+				int j = i;
+				while (j > first && distance[site] < distance[order[j - 1]])
+				{
+					order[j] = order[j - 1];
+					--j;
+				}
+				order[j] = site;
+			}
+			Visit(distance[Point()], now);
+		}
+	};
+
+	struct RaceAttempt
+	{
+		int rider = -1, decisionClock = -1;
+		uint32_t lastRequest = 0, previousResult = 0, previousRefusals = 0;
+		bool answered = false;
+	};
+
+	struct RaceClock
+	{
+		int previous = -1, limit = -1;
+		int32_t remaining = 0;
+		uint32_t state = 0;
+		Ped ped = 0;
+		ULONGLONG sampled = 0;
 	};
 
 	struct Selection
 	{
-		int date = -1;
-		Visit races[_countof(HorseRaceProgress::rivals)];
+		RaceRoute races[_countof(HorseRaceProgress::rivals)];
 		EscortVisit escort;
-		uint32_t raceRequests = 0;
+		RaceAttempt attempt;
+		RaceClock clock;
 
 		void ResetRaces()
 		{
 			for (auto &race : races) race = {};
-			raceRequests = 0;
+			attempt = {};
+			clock = {};
+		}
+
+		bool Final(int i) const
+		{
+			if (i < 0 || i >= int(_countof(HorseRaceProgress::points))) return false;
+			const int r = HorseRaceProgress::riderAtPoint[i];
+			const auto &v = races[r];
+			return v.Final() && v.Point() == i;
 		}
 	};
 	static Selection selected;
 
-	static uint32_t RaceMask()
+	static uint32_t RaceMask(HorseRaceProgress::Results &progress,
+		HorseRaceProgress::Results *refusals = nullptr)
 	{
-		constexpr int history = 17504 + 43 + raceId * 8;
+		constexpr int history = raceHistory;
 		const int hour = TIME::GET_CLOCK_HOURS();
-		uint32_t remaining, state, used, closed;
-		HorseRaceProgress::Results progress = {};
-		if (hour < 6 || hour >= 20 || !StartEnabled(raceId) || !Matches(history + 7, 1) ||
+		uint32_t remaining, state, closed;
+		if (selected.attempt.answered || hour < 6 || hour >= 20 ||
+			!StartEnabled(raceId) || !Matches(history + 7, 1) ||
 			!RdG(history + 5, state) || !state || state >= 7 ||
 			!RdG(history + 4, remaining) || static_cast<int32_t>(remaining) > 0 ||
-			!RdG(history + 6, closed) || !RdG(17504 + 13 + 259 / 31, used) ||
-			!HorseRaceProgress::Read(progress)) return 0;
+			!RdG(history + 6, closed) ||
+			!HorseRaceProgress::Read(progress, refusals)) return 0;
 		uint32_t mask = 0;
 		for (int i = 0; i < int(progress.size()); ++i)
-			if (HorseRaceProgress::CanRequest(i, history, progress, closed)) mask |= 1u << i;
-		uint32_t points = 0;
-		for (int i = 0; i < int(_countof(HorseRaceProgress::points)); ++i)
-			if ((mask & (1u << HorseRaceProgress::riderAtPoint[i])) && !(used & (1u << ((259 + i) % 31))))
-				points |= 1u << i;
-		return points;
+			if (HorseRaceProgress::CanRequest(i, history, progress, closed)) mask |= HorseRaceProgress::Sites(i);
+		return mask;
 	}
 
 	static bool TownOpen(int region)
@@ -5364,51 +5682,48 @@ namespace RoadEncounters
 		return RdG(23118 + 1 + region * 11, flags) && !(flags & ((1u << 25) | (1u << 26)));
 	}
 
-	static void Select(const Vector3 &pos, const EscortSites &sites, bool raceRunning, bool escortRunning,
-		int activeRival, bool escortPresent)
+	static bool EscortTownOpen(int i)
+	{
+		return TownOpen((i < 2 || i >= 9) ? 3 : 69);
+	}
+
+	static void Select(const Vector3 &pos, const EscortSites &sites, bool raceRunning, bool escortRunning)
 	{
 		if (!g_horseRaces && !g_escort) return;
-		const int date = (TIME::GET_CLOCK_YEAR() * 12 + TIME::GET_CLOCK_MONTH()) * 32 + TIME::GET_CLOCK_DAY_OF_MONTH();
-		if (selected.date != date)
-		{
-			selected.ResetRaces();
-			selected.date = date;
-		}
 		const uint32_t now = GAMEPLAY::GET_GAME_TIMER();
 		if (g_horseRaces)
 		{
 			using namespace HorseRaceProgress;
-			uint32_t masks[_countof(rivals)] = {};
-			const uint32_t allowed = RaceMask();
-			for (int i = 0; i < int(_countof(points)); ++i)
-				if (riderAtPoint[i] != activeRival) masks[riderAtPoint[i]] |= allowed & (1u << i);
-			const bool waiting = raceRunning || Matches(pending, raceId);
+			Results progress = {};
+			const uint32_t allowed = raceRunning || Matches(pending, raceId) ? 0 : RaceMask(progress);
 			for (int r = 0; r < int(_countof(rivals)); ++r)
-				selected.races[r].Choose(_countof(points), masks[r], now, waiting, [&](int i) {
-					return Distance2(pos, points[i][0], points[i][1]);
-				});
+				selected.races[r].Update(pos, allowed & Sites(r), now);
 		}
 		if (!g_escort) return;
 		auto &route = selected.escort;
-		if (escortRunning || escortPresent) return;
-		if (route.found) route.Restart();
-		if (route.Tenth()) return;
-		uint32_t available = 0;
-		const bool lagras = TownOpen(3), emerald = TownOpen(69);
-		for (int i = 0; i < escortCount; ++i)
+		if (route.Cooling()) return;
+		if (escortRunning) return;
+		if (route.encountered) { route.Finish(); return; }
+		route.available = false;
+		if (sites.used == none) return;
+		if (!route.count)
 		{
-			if (!sites.Available(i) || !((i < 2 || i >= 9) ? lagras : emerald)) continue;
-			if (i == route.departing)
+			uint32_t eligible = 0;
+			const bool lagras = TownOpen(3), emerald = TownOpen(69);
+			for (int i = 0; i < escortCount; ++i)
 			{
-				if (Distance2(pos, sites.points[i].x, sites.points[i].y) <= visitRadius2) continue;
-				route.departing = -1;
+				if (!sites.Valid(i)) return;
+				if (sites.Available(i) && ((i < 2 || i >= 9) ? lagras : emerald)) eligible |= 1u << i;
 			}
-			available |= 1u << i;
+			if (!eligible) return;
+			route.Plan(pos, (1u << escortCount) - 1, eligible, [&](int i) { return sites.points[i]; }, route.departing);
 		}
-		route.Choose(escortCount, available, now, false, [&](int i) {
-			return Distance2(pos, sites.points[i].x, sites.points[i].y);
-		});
-		if (route.Tenth()) route.reserved = sites.points[route.point];
+		const int i = route.Point();
+		if (!sites.Valid(i)) return;
+		const auto &p = sites.points[i];
+		route.available = true;
+		route.Visit(Distance2(pos, p.x, p.y), now);
+		if (route.Final()) route.available = sites.Available(route.Point()) && EscortTownOpen(route.Point());
 	}
 
 	static bool Queue(Player player, int event, int closest)
@@ -5416,7 +5731,7 @@ namespace RoadEncounters
 		if ((event != raceId && event != escortId) || closest < 0 ||
 			closest >= (event == raceId ? int(_countof(HorseRaceProgress::points)) : escortCount)) return false;
 		const int entry = table + 1 + event * 111, history = 17504 + 43 + event * 8;
-		const int start = event == raceId ? 259 : escortStart;
+		if (event == raceId && (!g_horseRaces || !selected.Final(closest) || selected.attempt.answered)) return false;
 		if (!Matches(1572887 + 12, none) || !Matches(table, 120) || !Matches(coords, 892) || !Matches(slots, 4)) return false;
 		if (!Matches(16, 0) || !Matches(18, 0) || !Matches(pending, none) || !Matches(pending + 3, 0) || !Matches(entry + 48, 0) ||
 			!Matches(table + 16075, 0) || !Matches(table + 16076, 0) || !Matches(table + 16077, 0) ||
@@ -5426,14 +5741,15 @@ namespace RoadEncounters
 		if (event == raceId && (!RdG(history + 4, cooldown) || static_cast<int32_t>(cooldown) > 0)) return false;
 		uint32_t state = 0;
 		if (!RdG(history + 5, state) || state >= 7 || (event == raceId && !state)) return false;
-		uint32_t block = 0, pointFlags = 0;
-		if (!RdG(table + 16035, block) || !StartEnabled(event) ||
-			!RdG(17504 + 12 + 1 + (start + closest) / 31, pointFlags))
-			return false;
-		if ((block & 1u) || (pointFlags & (1u << ((start + closest) % 31))))
-			return false;
-		if (event == escortId && (!selected.escort.Tenth() || selected.escort.point != closest ||
-			!Matches(history + 6, 0))) return false;
+		uint32_t block = 0;
+		if (!RdG(table + 16035, block) || (block & 1u) || !StartEnabled(event)) return false;
+		if (event == escortId)
+		{
+			const int site = escortStart + closest;
+			uint32_t pointFlags;
+			if (!selected.escort.Ready() || selected.escort.Point() != closest || !Matches(history + 6, 0) ||
+				!RdG(17504 + 13 + site / 31, pointFlags) || (pointFlags & (1u << (site % 31)))) return false;
+		}
 		const int controllers = SCRIPT::_GET_NUMBER_OF_INSTANCES_OF_SCRIPT_WITH_NAME_HASH(Joaat("medium_update"));
 		const int races = SCRIPT::_GET_NUMBER_OF_INSTANCES_OF_SCRIPT_WITH_NAME_HASH(Joaat("beat_horse_race"));
 		if (controllers != 1 || races != 0 ||
@@ -5474,19 +5790,19 @@ namespace RoadEncounters
 			!GAMEPLAY::GET_MISSION_FLAG();
 	}
 
-	static bool StartTenthEscort(Player player, Ped ped, const Vector3 &pos)
+	static bool StartFinalEscort(Player player, Ped ped, const Vector3 &pos)
 	{
 		auto &route = selected.escort;
-		const auto &p = route.reserved;
+		const int site = route.Point();
+		EscortSites sites;
+		if (!sites.Read() || !sites.Available(site) || !EscortTownOpen(site)) return false;
+		const auto &p = sites.points[site];
 		if (Distance2(pos, p.x, p.y) > 210.0f * 210.0f) return false;
 		const uint32_t now = GAMEPLAY::GET_GAME_TIMER();
 		if ((route.lastRequest && now - route.lastRequest < 3500u) || !CanApproach(player, ped)) return true;
 		const Ped mount = PED::GET_MOUNT(ped);
 		if (!mount || !ENTITY::DOES_ENTITY_EXIST(mount) || ENTITY::IS_ENTITY_DEAD(mount) ||
 			PED::_0xA911EE21EDF69DAF(mount)) return true;
-		const int site = route.point;
-		EscortSites sites;
-		if (!sites.Read() || !sites.Available(site) || !TownOpen((site < 2 || site >= 9) ? 3 : 69)) return true;
 		if (Queue(player, escortId, site))
 		{
 			ReleaseEscortBlock();
@@ -5495,12 +5811,96 @@ namespace RoadEncounters
 		return true;
 	}
 
+	static void ObserveRace()
+	{
+		auto read = [](int index, uint32_t &value) {
+			auto *slot = getStaticPtr("beat_horse_race", index);
+			return slot && Satchel_Read(reinterpret_cast<uintptr_t>(slot), value);
+		};
+		uint32_t event, point, rider, phase;
+		if (!read(18, event) || event != raceId ||
+			!read(70, point) || point >= _countof(HorseRaceProgress::points) ||
+			!read(402, rider) || rider != uint32_t(HorseRaceProgress::riderAtPoint[point]) ||
+			!read(1011, phase) || phase < 5 || phase > 12) return;
+		auto &attempt = selected.attempt;
+		attempt.rider = static_cast<int>(rider);
+		attempt.answered = true;
+		if (attempt.decisionClock < 0 && (phase == 5 || phase >= 9))
+			attempt.decisionClock = ClockSeconds();
+	}
+
+	static bool RaceDelayActive(Player player, Ped ped, ULONGLONG now)
+	{
+		auto &attempt = selected.attempt;
+		auto &timer = selected.clock;
+		uint32_t raw, state;
+		if (!RdG(raceHistory + 4, raw) || !RdG(raceHistory + 5, state) || !state || state >= 7 ||
+			!Matches(raceHistory + 7, 1)) return true;
+		if (!attempt.answered && attempt.rider >= 0)
+		{
+			HorseRaceProgress::Results results = {}, refusals = {};
+			if (!HorseRaceProgress::Read(results, &refusals)) return true;
+			const int r = attempt.rider;
+			if (results[r] > attempt.previousResult || refusals[r] > attempt.previousRefusals)
+				attempt.answered = true;
+			else if (uint32_t(GAMEPLAY::GET_GAME_TIMER()) - attempt.lastRequest >= 3500u) attempt = {};
+			else return true;
+		}
+		const int32_t current = static_cast<int32_t>(raw);
+		if (!attempt.answered && current <= 0)
+		{
+			timer = {};
+			return false;
+		}
+		const int clock = ClockSeconds();
+		int32_t target = (std::min)(current, encounterDelay);
+		if (attempt.answered)
+		{
+			target = (std::max)(0, encounterDelay - Elapsed(attempt.decisionClock, clock));
+			timer = {};
+		}
+		else
+		{
+			const bool continuous = timer.previous >= 0 && clock >= 0 && timer.state == state &&
+				timer.ped == ped && now - timer.sampled <= 10000 && current <= timer.remaining;
+			if (!continuous) timer.limit = -1;
+			else
+			{
+				if (timer.limit >= 0) timer.limit = (std::max)(0, timer.limit - (timer.remaining - current));
+				const int elapsed = Elapsed(timer.previous, clock);
+				if (elapsed > 300)
+				{
+					const int limit = (std::max)(0, (std::min)(timer.remaining, encounterDelay) - elapsed);
+					timer.limit = timer.limit < 0 ? limit : (std::min)(timer.limit, limit);
+				}
+			}
+			if (timer.limit >= 0) target = (std::min)(target, timer.limit);
+		}
+		const bool applied = target == current || (PLAYER::IS_PLAYER_PLAYING(player) && !GAMEPLAY::GET_MISSION_FLAG() &&
+			Matches(raceHistory + 4, raw) && WrG(raceHistory + 4, static_cast<uint32_t>(target)));
+		if (applied)
+		{
+			timer.limit = -1;
+			if (attempt.answered)
+			{
+				selected.races[attempt.rider] = {};
+				attempt = {};
+			}
+		}
+		timer.previous = clock;
+		timer.ped = ped;
+		timer.sampled = now;
+		timer.remaining = applied ? target : current;
+		timer.state = state;
+		return true;
+	}
+
 	static bool RoutedToEscort(const Vector3 &pos)
 	{
-		const int site = selected.escort.point;
+		const int site = selected.escort.Target();
 		if (!g_escort || site < 0 || !RADAR::IS_WAYPOINT_ACTIVE()) return false;
 		EscortSites sites;
-		if (!sites.Read() || !sites.Available(site)) return false;
+		if (!sites.Read() || !sites.Valid(site)) return false;
 		const auto &p = sites.points[site];
 		return Distance2(pos, p.x, p.y) <= 550.0f * 550.0f &&
 			Distance2(RADAR::GET_WAYPOINT_COORDS_3D(), p.x, p.y) < 45.0f * 45.0f;
@@ -5509,164 +5909,58 @@ namespace RoadEncounters
 
 static void RoadEncounters_Tick()
 {
-	const bool finalEscort = g_escort && RoadEncounters::selected.escort.Tenth();
+	using namespace RoadEncounters;
+	const bool finalEscort = g_escort && selected.escort.Ready();
 	if ((!g_horseRaces && !finalEscort) || !g_markersReady) return;
 	static ULONGLONG nextCheck = 0;
 	const ULONGLONG now = GetTickCount64();
 	if (now < nextCheck) return;
 	nextCheck = now + 500;
-
 	if (NETWORK::NETWORK_IS_SESSION_ACTIVE() || NETWORK::NETWORK_IS_GAME_IN_PROGRESS()) return;
 	const Player player = PLAYER::PLAYER_ID();
 	const Ped ped = PLAYER::PLAYER_PED_ID();
 	if (!ENTITY::DOES_ENTITY_EXIST(ped)) return;
-	const int hour = TIME::GET_CLOCK_HOURS();
-	constexpr int table = 1310750, raceId = 27, race = table + 1 + raceId * 111;
-	constexpr int coords = table + 13358, slots = table + 13321;
-	constexpr int history = 17504 + 42 + 1 + raceId * 8;
-	constexpr uint32_t none = 0xFFFFFFFFu;
-	constexpr int32_t maxCooldown = 43200;
-	uint32_t remaining = 0;
-	static int previousClock = -1;
-	static int32_t previousCooldown = 0, pendingClockLimit = -1;
-	static uint32_t previousHistoryState = 0;
-	static Ped previousClockPed = 0;
-	static ULONGLONG previousClockSample = 0;
-	bool validCooldown = false;
-	if (g_horseRaces && RdG(history + 4, remaining) && static_cast<int32_t>(remaining) > 0)
-	{
-		auto matches = [](int index, uint32_t expected) {
-			uint32_t value = 0;
-			return RdG(index, value) && value == expected;
-		};
-		char scriptName[32] = {};
-		uint32_t historyState = 0;
-		if (matches(1572887 + 12, none) && matches(table, 120) && matches(coords, 892) &&
-			matches(slots, 4) && matches(race + 2, 3) && matches(race + 37, 11) &&
-			matches(race + 38, 8192) && matches(race + 44, 0x430C0000u) && matches(race + 62, 5400) &&
-			Satchel_Read(reinterpret_cast<uintptr_t>(getGlobalPtr(race + 40)), scriptName, sizeof(scriptName)) &&
-			memcmp(scriptName, "beat_horse_race", sizeof("beat_horse_race")) == 0 &&
-			matches(history + 6, 0) && matches(history + 7, 1) &&
-			RdG(history + 5, historyState) && historyState >= 1 && historyState < 7 &&
-			SCRIPT::_GET_NUMBER_OF_INSTANCES_OF_SCRIPT_WITH_NAME_HASH(Joaat("medium_update")) == 1 &&
-			SCRIPT::_GET_NUMBER_OF_INSTANCES_OF_SCRIPT_WITH_NAME_HASH(Joaat("beat_horse_race")) == 0 &&
-			matches(race + 48, 0))
-		{
-			validCooldown = true;
-			const int day = TIME::GET_CLOCK_DAY_OF_WEEK();
-			const int minute = TIME::GET_CLOCK_MINUTES();
-			const int second = TIME::GET_CLOCK_SECONDS();
-			const bool validClock = day >= 0 && day < 7 && hour >= 0 && hour < 24 &&
-				minute >= 0 && minute < 60 && second >= 0 && second < 60;
-			const int clock = validClock ? day * 86400 + hour * 3600 + minute * 60 + second : -1;
-			int32_t current = static_cast<int32_t>(remaining);
-			const bool continuous = validClock && previousClock >= 0 &&
-				previousClockPed == ped && previousHistoryState == historyState &&
-				now - previousClockSample <= 10000 && current <= previousCooldown;
-			if (!continuous) pendingClockLimit = -1;
-			else
-			{
-				int elapsed = clock - previousClock;
-				if (elapsed < -5 * 86400) elapsed += 7 * 86400;
-				if (elapsed < -300 || elapsed > 2 * 86400) pendingClockLimit = -1;
-				else
-				{
-					if (pendingClockLimit >= 0)
-						pendingClockLimit = (std::max<int32_t>)(0, pendingClockLimit - (previousCooldown - current));
-					if (elapsed > 300)
-					{
-						const int32_t limit = (std::max<int32_t>)(0, (std::min)(previousCooldown, maxCooldown) - elapsed);
-						pendingClockLimit = pendingClockLimit < 0 ? limit : (std::min)(pendingClockLimit, limit);
-					}
-				}
-			}
-			int32_t target = (std::min)(current, maxCooldown);
-			if (pendingClockLimit >= 0) target = (std::min)(target, pendingClockLimit);
-			if (PLAYER::IS_PLAYER_PLAYING(player) && !GAMEPLAY::GET_MISSION_FLAG() &&
-				matches(history + 4, remaining))
-			{
-				if (target == current || WrG(history + 4, static_cast<uint32_t>(target)))
-				{
-					current = target;
-					pendingClockLimit = -1;
-				}
-			}
-			previousClock = clock;
-			previousClockPed = ped;
-			previousHistoryState = historyState;
-			previousClockSample = now;
-			previousCooldown = current;
-		}
-	}
-	if (!validCooldown)
-	{
-		previousClock = -1;
-		pendingClockLimit = -1;
-	}
-
-	using HorseRaceProgress::points;
 	const Vector3 pos = ENTITY::GET_ENTITY_COORDS(ped, TRUE, TRUE);
-	static Vector3 previousPos = {};
-	static ULONGLONG previousSample = 0;
-	const float stepX = pos.x - previousPos.x, stepY = pos.y - previousPos.y;
-	const float step2 = stepX * stepX + stepY * stepY;
-	const bool validStep = previousSample != 0 && now - previousSample <= 3000 && step2 <= 80.0f * 80.0f;
-	const Vector3 lastPos = previousPos;
-	previousPos = pos;
-	previousSample = now;
-	if (finalEscort && RoadEncounters::StartTenthEscort(player, ped, pos)) return;
-	if (!g_horseRaces) return;
+	bool available = false;
+	if (g_horseRaces && RaceTableReady())
+	{
+		const bool running = SCRIPT::_GET_NUMBER_OF_INSTANCES_OF_SCRIPT_WITH_NAME_HASH(joaat_hash("beat_horse_race")) > 0;
+		if (running || Matches(raceEntry + 48, 1) || Matches(pending, raceId))
+		{
+			ReleaseRaceBlock();
+			if (running) ObserveRace();
+			return;
+		}
+		BlockNaturalRace();
+		available = !RaceDelayActive(player, ped, now);
+	}
+	if (finalEscort && StartFinalEscort(player, ped, pos)) return;
+	if (!available) return;
+	using namespace HorseRaceProgress;
 	int closest = -1;
-	float distance2 = 350.0f * 350.0f;
-	auto &requested = RoadEncounters::selected.raceRequests;
-	for (int i = 0; i < int(_countof(points)); ++i)
+	float distance2 = 180.0f * 180.0f;
+	for (const auto &route : selected.races)
 	{
-		if (RoadEncounters::selected.races[HorseRaceProgress::riderAtPoint[i]].point != i)
-		{
-			requested &= ~(1u << i);
-			continue;
-		}
-		const float dx = pos.x - points[i][0], dy = pos.y - points[i][1];
-		const float d2 = dx * dx + dy * dy;
+		const int i = route.Target();
+		if (!selected.Final(i)) continue;
+		const float d2 = Distance2(pos, points[i][0], points[i][1]);
 		if (d2 <= distance2) { closest = i; distance2 = d2; }
-		if (d2 > 350.0f * 350.0f) requested &= ~(1u << i);
 	}
-	if (closest < 0) return;
-
-	if (hour < 6 || hour >= 20) return;
-	if (!RoadEncounters::CanApproach(player, ped)) return;
-	if (SCRIPT::_GET_NUMBER_OF_INSTANCES_OF_SCRIPT_WITH_NAME_HASH(Joaat("beat_horse_race")) != 0)
-		return;
-	if (distance2 < 60.0f * 60.0f || distance2 > 240.0f * 240.0f)
-		return;
-	const float oldDx = lastPos.x - points[closest][0], oldDy = lastPos.y - points[closest][1];
-	const float oldDistance2 = oldDx * oldDx + oldDy * oldDy;
-	if (!validStep || sqrtf(oldDistance2) - sqrtf(distance2) < 0.2f)
-		return;
-	if ((requested & (1u << closest)) || RoadEncounters::RoutedToEscort(pos)) return;
-	char name[32] = {};
-	if (!RoadEncounters::Matches(1572887 + 12, none) || !RoadEncounters::Matches(table, 120) || !RoadEncounters::Matches(coords, 892) || !RoadEncounters::Matches(slots, 4) ||
-		!RoadEncounters::Matches(race + 2, 3) || !RoadEncounters::Matches(race + 37, 11) || !RoadEncounters::Matches(race + 38, 8192) ||
-		!RoadEncounters::Matches(race + 44, 0x430C0000u) || !RoadEncounters::Matches(race + 62, 5400)) return;
-	if (!Satchel_Read(reinterpret_cast<uintptr_t>(getGlobalPtr(race + 40)), name, sizeof(name)) ||
-		memcmp(name, "beat_horse_race", sizeof("beat_horse_race")) != 0)
-		return;
-	for (int i = 0; i < int(_countof(points)); ++i)
-		for (int axis = 0; axis < 3; ++axis)
-		{
-			uint32_t bits = 0;
-			float value = 0.0f;
-			if (!RdG(coords + 1 + (259 + i) * 3 + axis, bits)) return;
-			memcpy(&value, &bits, sizeof(value));
-			if (!(fabsf(value - points[i][axis]) < 0.05f)) return;
-		}
-
-	if (!(RoadEncounters::RaceMask() & (1u << closest))) return;
-	if (RoadEncounters::Queue(player, raceId, closest))
+	if (closest < 0 || !CanApproach(player, ped) || RoutedToEscort(pos)) return;
+	Results results = {}, refusals = {};
+	if (!(RaceMask(results, &refusals) & (1u << closest))) return;
+	for (int axis = 0; axis < 3; ++axis)
 	{
-		nextCheck = now + 1500;
-		requested |= 1u << closest;
+		uint32_t bits;
+		float value;
+		if (!RdG(coords + 1 + (raceStart + closest) * 3 + axis, bits)) return;
+		memcpy(&value, &bits, sizeof(value));
+		if (!(fabsf(value - points[closest][axis]) < 0.05f)) return;
 	}
+	if (!Queue(player, raceId, closest)) return;
+	const int r = riderAtPoint[closest];
+	selected.attempt = { r, -1, uint32_t(GAMEPLAY::GET_GAME_TIMER()), results[r], refusals[r], false };
+	ReleaseRaceBlock();
 }
 
 struct SlotInfo { bool ok; uint32_t state, breed, model, gender; };
@@ -5713,65 +6007,65 @@ static uint32_t Joaat(const char *s)
 	return h;
 }
 
-static const char *kOnlineModels[] = {
-	"A_C_HORSE_AMERICANSTANDARDBRED_LIGHTBUCKSKIN",
-	"A_C_HORSE_APPALOOSA_BLACKSNOWFLAKE",
-	"A_C_HORSE_ARABIAN_GREY",
-	"A_C_HORSE_BRETON_GRULLODUN",
-	"A_C_HORSE_BRETON_MEALYDAPPLEBAY",
-	"A_C_HORSE_BRETON_REDROAN",
-	"A_C_HORSE_BRETON_SEALBROWN",
-	"A_C_HORSE_BRETON_SORREL",
-	"A_C_HORSE_BRETON_STEELGREY",
-	"A_C_HORSE_CRIOLLO_BAYBRINDLE",
-	"A_C_HORSE_CRIOLLO_BAYFRAMEOVERO",
-	"A_C_HORSE_CRIOLLO_BLUEROANOVERO",
-	"A_C_HORSE_CRIOLLO_DUN",
-	"A_C_HORSE_CRIOLLO_MARBLESABINO",
-	"A_C_HORSE_CRIOLLO_SORRELOVERO",
-	"A_C_HORSE_GYPSYCOB_PALOMINOBLAGDON",
-	"A_C_HORSE_GYPSYCOB_PIEBALD",
-	"A_C_HORSE_GYPSYCOB_SKEWBALD",
-	"A_C_HORSE_GYPSYCOB_SPLASHEDBAY",
-	"A_C_HORSE_GYPSYCOB_SPLASHEDPIEBALD",
-	"A_C_HORSE_GYPSYCOB_WHITEBLAGDON",
-	"A_C_HORSE_HUNGARIANHALFBRED_LIVERCHESTNUT",
-	"A_C_HORSE_KLADRUBER_BLACK",
-	"A_C_HORSE_KLADRUBER_CREMELLO",
-	"A_C_HORSE_KLADRUBER_DAPPLEROSEGREY",
-	"A_C_HORSE_KLADRUBER_GREY",
-	"A_C_HORSE_KLADRUBER_SILVER",
-	"A_C_HORSE_KLADRUBER_WHITE",
-	"A_C_HORSE_MISSOURIFOXTROTTER_BLACKTOVERO",
-	"A_C_HORSE_MISSOURIFOXTROTTER_BLUEROAN",
-	"A_C_HORSE_MISSOURIFOXTROTTER_BUCKSKINBRINDLE",
-	"A_C_HORSE_MISSOURIFOXTROTTER_DAPPLEGREY",
-	"A_C_HORSE_MISSOURIFOXTROTTER_SABLECHAMPAGNE",
-	"A_C_HORSE_MUSTANG_BLACKOVERO",
-	"A_C_HORSE_MUSTANG_BUCKSKIN",
-	"A_C_HORSE_MUSTANG_CHESTNUTTOVERO",
-	"A_C_HORSE_MUSTANG_GOLDENDUN",
-	"A_C_HORSE_MUSTANG_REDDUNOVERO",
-	"A_C_HORSE_NORFOLKROADSTER_BLACK",
-	"A_C_HORSE_NORFOLKROADSTER_DAPPLEDBUCKSKIN",
-	"A_C_HORSE_NORFOLKROADSTER_PIEBALDROAN",
-	"A_C_HORSE_NORFOLKROADSTER_ROSEGREY",
-	"A_C_HORSE_NORFOLKROADSTER_SPECKLEDGREY",
-	"A_C_HORSE_NORFOLKROADSTER_SPOTTEDTRICOLOR",
-	"A_C_HORSE_THOROUGHBRED_BLACKCHESTNUT",
-	"A_C_HORSE_TURKOMAN_BLACK",
-	"A_C_HORSE_TURKOMAN_CHESTNUT",
-	"A_C_HORSE_TURKOMAN_GREY",
-	"A_C_HORSE_TURKOMAN_PERLINO",
+static constexpr struct { const char *name; int dollars; } kOnlineModels[] = {
+	{ "A_C_HORSE_AMERICANSTANDARDBRED_LIGHTBUCKSKIN", 400 },
+	{ "A_C_HORSE_APPALOOSA_BLACKSNOWFLAKE", 500 },
+	{ "A_C_HORSE_ARABIAN_GREY", 1200 },
+	{ "A_C_HORSE_BRETON_GRULLODUN", 550 },
+	{ "A_C_HORSE_BRETON_MEALYDAPPLEBAY", 950 },
+	{ "A_C_HORSE_BRETON_REDROAN", 150 },
+	{ "A_C_HORSE_BRETON_SEALBROWN", 550 },
+	{ "A_C_HORSE_BRETON_SORREL", 150 },
+	{ "A_C_HORSE_BRETON_STEELGREY", 950 },
+	{ "A_C_HORSE_CRIOLLO_BAYBRINDLE", 550 },
+	{ "A_C_HORSE_CRIOLLO_BAYFRAMEOVERO", 950 },
+	{ "A_C_HORSE_CRIOLLO_BLUEROANOVERO", 150 },
+	{ "A_C_HORSE_CRIOLLO_DUN", 150 },
+	{ "A_C_HORSE_CRIOLLO_MARBLESABINO", 950 },
+	{ "A_C_HORSE_CRIOLLO_SORRELOVERO", 550 },
+	{ "A_C_HORSE_GYPSYCOB_PALOMINOBLAGDON", 550 },
+	{ "A_C_HORSE_GYPSYCOB_PIEBALD", 150 },
+	{ "A_C_HORSE_GYPSYCOB_SKEWBALD", 550 },
+	{ "A_C_HORSE_GYPSYCOB_SPLASHEDBAY", 950 },
+	{ "A_C_HORSE_GYPSYCOB_SPLASHEDPIEBALD", 950 },
+	{ "A_C_HORSE_GYPSYCOB_WHITEBLAGDON", 150 },
+	{ "A_C_HORSE_HUNGARIANHALFBRED_LIVERCHESTNUT", 1 },
+	{ "A_C_HORSE_KLADRUBER_BLACK", 150 },
+	{ "A_C_HORSE_KLADRUBER_CREMELLO", 550 },
+	{ "A_C_HORSE_KLADRUBER_DAPPLEROSEGREY", 950 },
+	{ "A_C_HORSE_KLADRUBER_GREY", 550 },
+	{ "A_C_HORSE_KLADRUBER_SILVER", 950 },
+	{ "A_C_HORSE_KLADRUBER_WHITE", 150 },
+	{ "A_C_HORSE_MISSOURIFOXTROTTER_BLACKTOVERO", 1125 },
+	{ "A_C_HORSE_MISSOURIFOXTROTTER_BLUEROAN", 1125 },
+	{ "A_C_HORSE_MISSOURIFOXTROTTER_BUCKSKINBRINDLE", 1125 },
+	{ "A_C_HORSE_MISSOURIFOXTROTTER_DAPPLEGREY", 1125 },
+	{ "A_C_HORSE_MISSOURIFOXTROTTER_SABLECHAMPAGNE", 1125 },
+	{ "A_C_HORSE_MUSTANG_BLACKOVERO", 500 },
+	{ "A_C_HORSE_MUSTANG_BUCKSKIN", 500 },
+	{ "A_C_HORSE_MUSTANG_CHESTNUTTOVERO", 500 },
+	{ "A_C_HORSE_MUSTANG_GOLDENDUN", 500 },
+	{ "A_C_HORSE_MUSTANG_REDDUNOVERO", 500 },
+	{ "A_C_HORSE_NORFOLKROADSTER_BLACK", 150 },
+	{ "A_C_HORSE_NORFOLKROADSTER_DAPPLEDBUCKSKIN", 950 },
+	{ "A_C_HORSE_NORFOLKROADSTER_PIEBALDROAN", 550 },
+	{ "A_C_HORSE_NORFOLKROADSTER_ROSEGREY", 550 },
+	{ "A_C_HORSE_NORFOLKROADSTER_SPECKLEDGREY", 150 },
+	{ "A_C_HORSE_NORFOLKROADSTER_SPOTTEDTRICOLOR", 950 },
+	{ "A_C_HORSE_THOROUGHBRED_BLACKCHESTNUT", 450 },
+	{ "A_C_HORSE_TURKOMAN_BLACK", 1000 },
+	{ "A_C_HORSE_TURKOMAN_CHESTNUT", 1000 },
+	{ "A_C_HORSE_TURKOMAN_GREY", 1000 },
+	{ "A_C_HORSE_TURKOMAN_PERLINO", 1000 },
 };
 
 enum { DONOR_1 = 0, DONOR_2, DONOR_3, DONOR_4, F_COUNT };
-struct Donor { uint32_t breed, model; };
+struct Donor { uint32_t breed, model, item; };
 static const Donor kDonors[F_COUNT] = {
-	{ 0xF1F348C6, 0x36AE742C },
-	{ 0xFFE664AC, 0xC97A99C6 },
-	{ 0xC5B77047, 0xDC4D3F6B },
-	{ 0xCC41EF1A, 0x400B3937 },
+	{ 0xF1F348C6, 0x36AE742C, joaat_hash("HORSE_BREED_MURFREEBROOD_MANGE_01") },
+	{ 0xFFE664AC, 0xC97A99C6, joaat_hash("HORSE_BREED_MURFREEBROOD_MANGE_02") },
+	{ 0xC5B77047, 0xDC4D3F6B, joaat_hash("HORSE_BREED_MURFREEBROOD_MANGE_03") },
+	{ 0xCC41EF1A, 0x400B3937, joaat_hash("HORSE_BREED_TENNESSEEWALKER_CHESTNUT") },
 };
 
 static uint32_t BreedOf(const char *model)
@@ -5782,17 +6076,23 @@ static uint32_t BreedOf(const char *model)
 	return Joaat(n.c_str());
 }
 
-struct OnlineModel { uint32_t hash; uint32_t breed; string name; };
+struct OnlineModel { uint32_t hash; uint32_t breed; string name; int baseCents; };
 static string BreedKey(const string &modelName)
 {
 	string n = modelName;
 	if (n.size() > 10 && n.compare(0, 10, "A_C_HORSE_") == 0) n = n.substr(10);
 	return "BREED_" + n + "_BREED";
 }
-static vector<OnlineModel> g_online;
 static const OnlineModel *FindOnline(uint32_t model)
 {
-	for (size_t i = 0; i < g_online.size(); i++) if (g_online[i].hash == model) return &g_online[i];
+	static const auto models = [] {
+		vector<OnlineModel> out;
+		out.reserve(_countof(kOnlineModels));
+		for (const auto &horse : kOnlineModels)
+			out.push_back({ Joaat(horse.name), BreedOf(horse.name), horse.name, horse.dollars * 100 });
+		return out;
+	}();
+	for (const auto &horse : models) if (horse.hash == model) return &horse;
 	return nullptr;
 }
 
@@ -5950,6 +6250,8 @@ static int g_liveHorse[F_COUNT] = { -1, -1, -1, -1 };
 static constexpr int kHorseHistory = 40;
 static DWORD g_horseRetrySince = 0;
 static constexpr DWORD kStallBytes = 16384;
+static constexpr DWORD kBrandOffset = 2 * kStallBytes;
+static const string kBrandHeader = "[Dreamaker.Braithwaite.1]\r\n";
 
 static HorseGuid ReadHorseGuid(int slot, SatchelTrimInventory &inventory)
 {
@@ -6109,7 +6411,13 @@ struct StallFile
 static bool ReadStallFile(StallFile &file, StallRecords &records, uint64_t &generation)
 {
 	LARGE_INTEGER size{};
-	if (!GetFileSizeEx(file.handle, &size) || size.QuadPart > 2 * kStallBytes) return false;
+	if (!GetFileSizeEx(file.handle, &size)) return false;
+	if (size.QuadPart > kBrandOffset)
+	{
+		string header;
+		const DWORD n = DWORD((std::min)(size.QuadPart - kBrandOffset, LONGLONG(kBrandHeader.size())));
+		if (!file.read(kBrandOffset, n, header) || kBrandHeader.compare(0, n, header) != 0) return false;
+	}
 	generation = 0;
 	records.clear();
 	if (!size.QuadPart) return true;
@@ -7019,6 +7327,22 @@ static Ped SlotPed(int slot)
 	return (Ped)ped;
 }
 
+static bool ShopMountRegistered(const ShopHorse &horse)
+{
+	for (int i = 0; i < kSlots; ++i)
+		if (SlotPed(i) == horse.ped) return true;
+	static const bool supported = NoAutosaveAlert::Supported(GetModuleHandleW(nullptr));
+	if (!supported || NETWORK::NETWORK_IS_SESSION_ACTIVE() || NETWORK::NETWORK_IS_GAME_IN_PROGRESS()) return false;
+	constexpr int candidate = kHorsePedArray + 404;
+	uint32_t count = 0, ped = 0, ready = 0, started = 0;
+	if (!RdG(kHorsePedArray, count) || count != kSlots || !RdG(candidate, ped) || ped != uint32_t(horse.ped) ||
+		!RdG(candidate + 5, ready) || ready || !RdG(candidate + 6, started) || !started) return false;
+	const uint32_t now = GAMEPLAY::GET_GAME_TIMER();
+	if (now - started < 2000u && now > 2000u) WrG(candidate + 6, now - 2000u);
+	WrG(candidate + 5, 1);
+	return false;
+}
+
 static string TrimNickname(const string &s)
 {
 	size_t b = s.find_first_not_of(" \t\r\n");
@@ -7045,7 +7369,222 @@ static void NoteOwnedHorse(Ped ped)
 	}
 	if (!tracked && ENTITY::DOES_ENTITY_EXIST(ped)) g_ownedHorsePeds.push_back(ped);
 }
-static const ApocalypseHorseEntry *FindApocalypseHorse(Ped horse, DWORD *resolvedModel, DWORD *visibleModelOut)
+
+struct CoatTag
+{
+	DWORD drawable, albedo, normal, material, palette;
+	int tint0, tint1, tint2;
+};
+
+enum class CoatStyle { Pale, Black, White, Red };
+static constexpr char kRedEyeTexture[] = "p_c_horse_01_teef_000_c0_002_ab";
+static constexpr DWORD kRedHorseEyes = joaat_hash(kRedEyeTexture);
+
+struct CoatSet
+{
+	DWORD model, iris;
+	CoatStyle style;
+	float lean, scaleFactor;
+
+	bool Matches(const CoatSet &other) const
+	{
+		return model == other.model && iris == other.iris && style == other.style &&
+			lean == other.lean && scaleFactor == other.scaleFactor;
+	}
+};
+
+struct ApocalypseHorseEntry
+{
+	ApocalypseLook look;
+	vector<CoatSet> models;
+	vector<string> requiredNames;
+
+	const CoatSet *FindModel(DWORD hash) const
+	{
+		for (const auto &set : models)
+			if (set.model == hash) return &set;
+		return nullptr;
+	}
+};
+
+static vector<ApocalypseHorseEntry> g_apocalypseHorses;
+
+static constexpr struct { DWORD model; float size; } kHorseSizes[] = {
+	{0xC132BAD0, 0.89060000f}, {0x05C70C99, 0.90470000f}, {0x4955CBE3, 0.90470000f}, {0x790B9F4B, 0.90470000f}, {0xC0A1CE3D, 0.90470000f},
+	{0xC21AB789, 0.90470000f}, {0x05052866, 0.91875000f}, {0x5933FD24, 0.91875000f}, {0x5DFCD1F9, 0.91875000f}, {0x88D6A59E, 0.91875000f},
+	{0xA52D4FC0, 0.91875000f}, {0xAD14C46D, 0.91875000f}, {0xC8DA3400, 0.91875000f}, {0xE7F3880C, 0.91875000f}, {0x6ADB82FE, 0.93281000f},
+	{0x8AF8EE20, 0.93281000f}, {0x9BE270D3, 0.93281000f}, {0xAF2695EE, 0.93281000f}, {0xB998E803, 0.93281000f}, {0xE52CB9B2, 0.93281000f},
+	{0x029CBA4A, 0.93750000f}, {0x0471D5D2, 0.93750000f}, {0x1C8CC068, 0.93750000f}, {0x44D40E4A, 0.93750000f}, {0x62121AEC, 0.93750000f},
+	{0x707C8EBE, 0.93750000f}, {0x7E4DF66E, 0.93750000f}, {0xB9A41AA7, 0.93750000f}, {0x1E367ED2, 0.94375000f}, {0x2DACB4A3, 0.94375000f},
+	{0x43DB06BB, 0.94375000f}, {0x6CCCC38E, 0.94375000f}, {0x7FF9E2AE, 0.94375000f}, {0x99770A35, 0.94375000f}, {0x0660E640, 0.94687490f},
+	{0x6B54E5D1, 0.94687490f}, {0x7FE4BEC5, 0.94687490f}, {0xA762AEDD, 0.94687490f}, {0xB4CA3CB2, 0.94687490f}, {0xC97A99C6, 0.94687490f},
+	{0xF31B7859, 0.96090000f}, {0x2405C422, 0.97500000f}, {0x36AE742C, 0.97500000f}, {0x3A5BC787, 0.97500000f}, {0x7EF6A7DC, 0.97500000f},
+	{0xA353367A, 0.97500000f}, {0xBC030D85, 0.97500000f}, {0xC2A67972, 0.97500000f}, {0xC2B8CE6B, 0.97500000f}, {0xDF55F5E6, 0.97500000f},
+	{0xE71EBBF9, 0.97810000f}, {0x1A9FA880, 0.97812500f}, {0x30331B80, 0.97812500f}, {0x3E85EE41, 0.97812500f}, {0x3FE5B95B, 0.97812500f},
+	{0x400B3937, 0.97812500f}, {0x41D65902, 0.97812500f}, {0x43F0DC62, 0.97812500f}, {0x57FA17A0, 0.97812500f}, {0x9C978CB3, 0.97812500f},
+	{0xA8EE5C74, 0.97812500f}, {0xBBE15017, 0.97812500f}, {0xD4A3E715, 0.97812500f}, {0xDC4D3F6B, 0.97812500f}, {0xE8BEFB8D, 0.97812500f},
+	{0xFAE16B63, 0.97812500f}, {0x1417E305, 0.98125000f}, {0x5C0D2B7A, 0.98125000f}, {0x999E5DCF, 0.98125000f}, {0xAA19E1E1, 0.98125000f},
+	{0xD74136AD, 0.98125000f}, {0xDB18CA2B, 0.98125000f}, {0x1E31107B, 0.98900000f}, {0x52AC7C75, 0.98900000f}, {0x5F5BC124, 0.98900000f},
+	{0x797EDE19, 0.98900000f}, {0xB0004639, 0.98900000f}, {0xBB31267C, 0.98900000f}, {0xC7DE4819, 0.98900000f}, {0xE6EE2A0B, 0.98900000f},
+	{0x2A100154, 1.00310000f}, {0x2C80A080, 1.00310000f}, {0xE57FC660, 1.00310000f}, {0x3C0E4E87, 1.01700000f}, {0x3D5A780F, 1.01700000f},
+	{0x501BFB75, 1.01700000f}, {0x651B47C7, 1.01700000f}, {0x68F5058D, 1.01700000f}, {0x78B24176, 1.01700000f}, {0xA5A0532E, 1.01700000f},
+	{0xAB13C4C9, 1.01700000f}, {0xB49928F8, 1.01700000f}, {0xF1430568, 1.01700000f}, {0xF30EC4B4, 1.01700000f}, {0xF6ACED8C, 1.01700000f},
+	{0x1165B6EB, 1.01875000f}, {0x9B099788, 1.01875000f}, {0xA0A6C640, 1.01875000f}, {0x0348B323, 1.03125000f}, {0x703EBD85, 1.03125000f},
+	{0x9997DF40, 1.03125000f}, {0xB57D0193, 1.03125000f}, {0xE4AD6760, 1.03125000f}, {0xED07737A, 1.03125000f}, {0x8FDFD716, 1.03750000f},
+	{0x91F36592, 1.03750000f}, {0x9FA968B5, 1.03750000f}, {0xC7103AB0, 1.03750000f}, {0xD96F40C6, 1.03750000f}, {0xF867D7E4, 1.03750000f},
+	{0x29AD5E2F, 1.04500000f}, {0x2A0483C6, 1.04500000f}, {0x4394FBA4, 1.04500000f}, {0x5A4153F2, 1.04500000f}, {0x6572D46D, 1.04500000f},
+	{0x88828382, 1.04500000f}, {0xA06225BC, 1.04500000f}, {0xBF5D6994, 1.04500000f}, {0xD977CC20, 1.04500000f}, {0xDDAE9AEA, 1.04500000f},
+	{0x8739A629, 1.05930000f}, {0x970E1781, 1.05930000f}, {0xA3C3F4C6, 1.05930000f}, {0xDA23037A, 1.05930000f}, {0x20C6D093, 1.07340000f},
+	{0x28F9976A, 1.07340000f}, {0x33598622, 1.07340000f}, {0x5EF3CBDA, 1.07340000f}, {0x35A71C98, 1.08125000f}, {0x6EF6C345, 1.08125000f},
+	{0x7E67718B, 1.08125000f}, {0x8504B2AA, 1.08125000f}, {0x8D4BE5DE, 1.08125000f}, {0xE0A34BD3, 1.08125000f}, {0x65A30467, 1.08750000f},
+	{0x8EF089E3, 1.08750000f}, {0x9E19AA66, 1.08750000f}, {0xCF246898, 1.08750000f}, {0xFB55A30A, 1.08750000f}, {0x37DD4055, 1.10150000f},
+	{0xDD04A33F, 1.10150000f}, {0x0225752B, 1.14370000f}, {0x2FD9844A, 1.14370000f}, {0x3F8A66B8, 1.14370000f},
+};
+
+
+static bool HasCoatTexture(const string &iniPath, const string &name)
+{
+	const string dir = iniPath.substr(0, iniPath.find_last_of("\\/") + 1) + "lml\\Dreamaker-Mod\\";
+	wchar_t root[MAX_PATH];
+	if (!MultiByteToWideChar(CP_ACP, 0, dir.c_str(), -1, root, MAX_PATH)) return false;
+	const wstring guid(name.begin(), name.end()), hd = guid + L"+hi";
+	vector<wstring> assets;
+	bool lowFound = false, highFound = false;
+	const HMODULE xml = LoadLibraryExW(L"xmllite.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+	const HMODULE shell = LoadLibraryExW(L"shlwapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+	using OpenStream = HRESULT (WINAPI *)(LPCWSTR, DWORD, IStream **);
+	const auto open = shell ? reinterpret_cast<OpenStream>(GetProcAddress(shell, "SHCreateStreamOnFileW")) : nullptr;
+	const auto create = xml ? reinterpret_cast<decltype(&CreateXmlReader)>(GetProcAddress(xml, "CreateXmlReader")) : nullptr;
+
+	auto read = [&](const wstring &file, bool manifest) {
+		IStream *stream = nullptr;
+		IXmlReader *reader = nullptr;
+		if (!open || !create || FAILED(open(file.c_str(), STGM_READ | STGM_SHARE_DENY_NONE, &stream))) return false;
+		const HRESULT made = create(__uuidof(IXmlReader), reinterpret_cast<void **>(&reader), nullptr);
+		if (FAILED(made)) { stream->Release(); return false; }
+		reader->SetProperty(XmlReaderProperty_DtdProcessing, DtdProcessing_Prohibit);
+		HRESULT hr = reader->SetInput(stream);
+		XmlNodeType type;
+		wstring tag;
+		bool animal = false, low = false, high = false, match = false;
+		UINT animalDepth = 0;
+		while (SUCCEEDED(hr) && (hr = reader->Read(&type)) == S_OK)
+		{
+			const wchar_t *text = nullptr;
+			if (type == XmlNodeType_Element || type == XmlNodeType_EndElement)
+			{
+				if (FAILED(reader->GetLocalName(&text, nullptr))) break;
+				tag = text;
+				const bool start = type == XmlNodeType_Element && !reader->IsEmptyElement();
+				if (manifest && start && tag == L"DataFile")
+				{
+					const bool typed = reader->MoveToAttributeByName(L"type", nullptr) == S_OK;
+					if (!typed || FAILED(reader->GetValue(&text, nullptr)) || _wcsicmp(text, L"METAPED_ASSETS")) tag.clear();
+					if (typed) reader->MoveToElement();
+				}
+				if (!manifest && tag == L"albedoAnimal")
+				{
+					animal = start;
+					reader->GetDepth(&animalDepth);
+				}
+				else if (animal && tag == L"Item")
+				{
+					UINT depth = 0;
+					reader->GetDepth(&depth);
+					if (depth == animalDepth + 1) low = high = false;
+				}
+				if (!start) tag.clear();
+				continue;
+			}
+			if ((type != XmlNodeType_Text && type != XmlNodeType_CDATA) || tag.empty() ||
+				FAILED(reader->GetValue(&text, nullptr))) continue;
+			wstring value(text);
+			const size_t first = value.find_first_not_of(L" \r\n\t");
+			if (first == wstring::npos) continue;
+			value = value.substr(first, value.find_last_not_of(L" \r\n\t") - first + 1);
+			if (!manifest)
+			{
+				if (animal && tag == L"guid") low = !_wcsicmp(value.c_str(), guid.c_str());
+				if (animal && tag == L"guidHd") high = !_wcsicmp(value.c_str(), hd.c_str());
+				if (low && high) match = true;
+				continue;
+			}
+			if (tag != L"StreamingFiles" && tag != L"DataFile") continue;
+			replace(value.begin(), value.end(), L'/', L'\\');
+			if (value.front() == L'\\' || value.find(L':') != wstring::npos ||
+				(L"\\" + value + L"\\").find(L"\\..\\") != wstring::npos) continue;
+			if (tag == L"DataFile") assets.push_back(root + value);
+			else
+			{
+				const wstring prefix = root + value + L"\\";
+				auto exists = [&](const wstring &id) {
+					const DWORD attr = GetFileAttributesW((prefix + id + L".ytd").c_str());
+					return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+				};
+				lowFound |= exists(guid);
+				highFound |= exists(hd);
+			}
+		}
+		reader->Release();
+		stream->Release();
+		return hr == S_FALSE && (manifest || match);
+	};
+
+	bool found = false;
+	if (read(wstring(root) + L"install.xml", true) && lowFound && highFound)
+		for (const auto &file : assets)
+			if (read(file, false)) { found = true; break; }
+	if (shell) FreeLibrary(shell);
+	if (xml) FreeLibrary(xml);
+	return found;
+}
+
+static void LoadApocalypseHorses(const string &iniPath)
+{
+	static constexpr float minimum = 0.94666666f;
+	const bool hasRedEyes = HasCoatTexture(iniPath, kRedEyeTexture);
+	g_apocalypseHorses.clear();
+
+	auto loadGroup = [&](ApocalypseLook look, const char *key, CoatStyle style, DWORD iris, initializer_list<string> names) {
+		char buf[4096];
+		DWORD length = GetPrivateProfileStringA("ApocalypseHorses", key, "", buf, sizeof(buf), iniPath.c_str());
+		if (!length || length >= sizeof(buf) - 1) return;
+		ApocalypseHorseEntry entry = { look, {}, names };
+		CoatSet set = {};
+		set.style = style;
+		set.iris = iris == kRedHorseEyes && !hasRedEyes ? 0 : iris;
+		if (style == CoatStyle::Black || style == CoatStyle::White) set.lean = 0.50f;
+
+		stringstream models(buf);
+		string token;
+		char *end = nullptr;
+		while (getline(models, token, '|'))
+		{
+			const size_t colon = token.find(':');
+			if (colon == string::npos || Trim(token.substr(colon + 1)) != "1") continue;
+			const string id = Trim(token.substr(0, colon));
+			set.model = strtoul(id.c_str(), &end, 0);
+			if (!set.model || *end || entry.FindModel(set.model)) continue;
+			for (const auto &horse : kHorseSizes)
+			{
+				if (horse.model != set.model) continue;
+				set.scaleFactor = minimum > horse.size ? minimum / horse.size : 1.0f;
+				entry.models.push_back(set);
+				break;
+			}
+		}
+		if (!entry.models.empty()) g_apocalypseHorses.push_back(std::move(entry));
+	};
+	// Brown Eyes - 0x25D15B14
+	// Blue Eyes - 0x74791D3A
+	// Red Eyes	- 0xBC0833FC
+	loadGroup(ApocalypseLook::Death, "DeathHorse", CoatStyle::Pale, 0xBC0833FC, { "Death", "Death Horse", "Morte" });
+	loadGroup(ApocalypseLook::Famine, "FamineHorse", CoatStyle::Black, 0xBC0833FC, { "Famine", "Famine Horse", "Fome" });
+	loadGroup(ApocalypseLook::Pestilence, "PestilenceHorse", CoatStyle::White, 0xBC0833FC, { "Pestilence", "Pestilence Horse", "Peste" });
+	loadGroup(ApocalypseLook::War, "WarHorse", CoatStyle::Red, 0xBC0833FC, { "War", "War Horse", "Guerra" });
+}
+
+static const CoatSet *FindApocalypseHorse(Ped horse, DWORD *resolvedModel, DWORD *visibleModelOut, ApocalypseLook *look)
 {
 	if (g_apocalypseHorses.empty() || horse == 0 ||
 		!ENTITY::DOES_ENTITY_EXIST(horse) || ENTITY::IS_ENTITY_DEAD(horse)) return nullptr;
@@ -7075,13 +7614,15 @@ static const ApocalypseHorseEntry *FindApocalypseHorse(Ped horse, DWORD *resolve
 
 	for (const ApocalypseHorseEntry &entry : g_apocalypseHorses)
 	{
-		if (!entry.MatchesModel(realModel)) continue;
+		const CoatSet *selected = entry.FindModel(realModel);
+		if (!selected) continue;
 		const string nickname = TrimNickname(ReadName(slot));
 		for (const string &requiredName : entry.requiredNames)
 		{
 			if (!SameName(nickname, requiredName)) continue;
 			if (visibleModelOut) *visibleModelOut = visibleModel;
-			return &entry;
+			if (look) *look = entry.look;
+			return selected;
 		}
 	}
 	return nullptr;
@@ -7346,197 +7887,30 @@ static void ApplyStableHudSafe(bool inMenu)
 	}
 }
 
-enum CoatTagType { coat, scale };
-
-struct CoatTag
-{
-    CoatTagType type;
-    DWORD drawable, albedo, normal, material, palette;
-    int tint0, tint1, tint2;
-    float scaleValue;
-
-    CoatTag(CoatTagType tagType, float value)
-        : type(tagType), drawable(0), albedo(0), normal(0), material(0), palette(0),
-          tint0(0), tint1(0), tint2(0), scaleValue(value) {}
-
-    CoatTag(DWORD d, DWORD a, DWORD n, DWORD m)
-        : type(coat), drawable(d), albedo(a), normal(n), material(m), palette(0),
-          tint0(0), tint1(0), tint2(0), scaleValue(0.0f) {}
-
-    CoatTag(DWORD d, DWORD a, DWORD n, DWORD m, DWORD p, int t0, int t1, int t2)
-        : type(coat), drawable(d), albedo(a), normal(n), material(m), palette(p),
-          tint0(t0), tint1(t1), tint2(t2), scaleValue(0.0f) {}
-};
-
-struct CoatSet
-{
-	const char *owner;
-	DWORD model;
-	const CoatTag *modded;
-	int nModded;
-	const CoatTag *vanilla;
-	int nVanilla;
-	CoatTag mane, tail;
-};
-
-static CoatTag HorseHair(DWORD drawable, DWORD albedo, int t0, int t1, int t2)
-{
-	return CoatTag(drawable, albedo, 0xE205E86E, 0x74C75769, 0xA4041CEF, t0, t1, t2);
-}
-
-static const CoatTag kCoat_arabian_black_Vanilla[] = {
-    { scale, 0.91875000f },
-	{ 0x3E83CEA8, 0x2B5C884B, 0xA377AC88, 0x36DFD0D7, 0xA4041CEF, 21, 195, 132 },
-	{ 0x4A4A3A1A, 0xA1AC42C9, 0xF50673B6, 0xB36C0BE0, 0xA4041CEF, 21, 138, 138 },
-};
-static const CoatTag kCoat_arabian_black_Modded[] = {
-    { scale, 0.94666666f },
-	{ 0x3E83CEA8, 0x2B5C884B, 0xA377AC88, 0x36DFD0D7, 0xA4041CEF, 138, 138, 138 },
-	{ 0x4A4A3A1A, 0xA1AC42C9, 0xF50673B6, 0xB36C0BE0, 0xA4041CEF, 138, 138, 138 },
-};
-static const CoatTag kCoat_arabian_redchestnut_Vanilla[] = {
-    { scale, 0.91875000f },
-	{ 0x3E83CEA8, 0x686891C5, 0xA377AC88, 0x36DFD0D7, 0xA4041CEF, 176, 176, 136 },
-	{ 0x4A4A3A1A, 0x3C3834FD, 0xF50673B6, 0xB36C0BE0, 0xA4041CEF, 176, 176, 114 },
-};
-static const CoatTag kCoat_arabian_redchestnut_Modded[] = {
-    { scale, 0.94666666f },
-	{ 0x3E83CEA8, 0x686891C5, 0xA377AC88, 0x36DFD0D7, 0xA4041CEF, 176, 176, 138 },
-	{ 0x4A4A3A1A, 0x3C3834FD, 0xF50673B6, 0xB36C0BE0, 0xA4041CEF, 176, 176, 138 },
-};
-static const CoatTag kCoat_arabian_rosegreybay_Vanilla[] = {
-    { scale, 0.91875000f },
-};
-static const CoatTag kCoat_arabian_rosegreybay_Modded[] = {
-    { scale, 0.94666666f },
-};
-static const CoatTag kCoat_arabian_white_Vanilla[] = {
-    { scale, 0.91875000f },
-	{ 0x3E83CEA8, 0x748FF64F, 0xA377AC88, 0x36DFD0D7, 0xA4041CEF, 18, 1, 5 },
-	{ 0x4A4A3A1A, 0xD24DD595, 0xF50673B6, 0xB36C0BE0, 0xA4041CEF, 18, 1, 6 },
-};
-static const CoatTag kCoat_arabian_white_Modded[] = {
-    { scale, 0.94666666f },
-	{ 0x3E83CEA8, 0x06D1BFB5, 0xA377AC88, 0x36DFD0D7, 0xA4041CEF, 99, 195, 99 },
-	{ 0x4A4A3A1A, 0x1597BB51, 0xF50673B6, 0xB36C0BE0, 0xA4041CEF, 99, 195, 99 },
-};
-static const CoatTag kCoat_kentuckysaddle_black_Vanilla[] = {
-	{ 0x3E83CEA8, 0x9ED04A50, 0xA377AC88, 0x36DFD0D7, 0xA4041CEF, 138, 0, 197 },
-	{ 0x4A4A3A1A, 0x4D96CB3A, 0xF50673B6, 0xB36C0BE0, 0xA4041CEF, 138, 0, 172 },
-};
-static const CoatTag kCoat_kentuckysaddle_black_Modded[] = {
-	{ 0x3E83CEA8, 0x9ED04A50, 0xA377AC88, 0x36DFD0D7, 0xA4041CEF, 138, 138, 138 },
-	{ 0x4A4A3A1A, 0x4D96CB3A, 0xF50673B6, 0xB36C0BE0, 0xA4041CEF, 138, 138, 138 },
-};
-static const CoatTag kCoat_mustang_wildbay_Vanilla[] = {
-    { scale, 0.93750000f },
-	{ 0xB45BC8BF, 0x25D15B14, 0xB283DA4F, 0x1CA4EAA6 },
-};
-static const CoatTag kCoat_mustang_wildbay_Modded[] = {
-    { scale, 0.94666666f },
-	{ 0xB45BC8BF, 0x74791D3A, 0xB283DA4F, 0x1CA4EAA6 },
-};
-static const CoatTag kCoat_norfolkroadster_black_Vanilla[] = {
-	{ 0x8591E73A, 0x27E50F8A, 0x59FA709B, 0x700BF538, 0xA4041CEF, 138, 18, 197 },
-	{ 0x53A5483F, 0x62056C46, 0xAAB5F570, 0x508981E0, 0xA4041CEF, 138, 18, 138 },
-};
-static const CoatTag kCoat_norfolkroadster_black_Modded[] = {
-	{ 0x8591E73A, 0x27E50F8A, 0x59FA709B, 0x700BF538, 0xA4041CEF, 138, 138, 138 },
-	{ 0x53A5483F, 0x62056C46, 0xAAB5F570, 0x508981E0, 0xA4041CEF, 138, 138, 138 },
-};
-static const CoatTag kCoat_turkoman_black_Vanilla[] = {
-	{ 0x8591E73A, 0xD7DDE492, 0xA377AC88, 0x36DFD0D7, 0xA4041CEF, 138, 195, 0 },
-	{ 0x53A5483F, 0xE364BEC6, 0xF50673B6, 0xB36C0BE0, 0xA4041CEF, 138, 195, 8 },
-};
-static const CoatTag kCoat_turkoman_black_Modded[] = {
-	{ 0x8591E73A, 0xD7DDE492, 0xA377AC88, 0x36DFD0D7, 0xA4041CEF, 138, 138, 138 },
-	{ 0x53A5483F, 0xE364BEC6, 0xF50673B6, 0xB36C0BE0, 0xA4041CEF, 138, 138, 138 },
-};
-static const CoatTag kCoat_shire_ravenblack_Vanilla[] = {
-	{ 0xB45BC8BF, 0x25D15B14, 0xB283DA4F, 0x1CA4EAA6 },
-	{ 0x3E83CEA8, 0xEBFD74C8, 0xA377AC88, 0x36DFD0D7, 0xA4041CEF, 21, 195, 138 },
-	{ 0x4A4A3A1A, 0x110F0797, 0xF50673B6, 0xB36C0BE0, 0xA4041CEF, 138, 138, 138 },
-};
-static const CoatTag kCoat_shire_ravenblack_Modded[] = {
-	{ 0xB45BC8BF, 0x74791D3A, 0xB283DA4F, 0x1CA4EAA6 },
-	{ 0x3E83CEA8, 0xEBFD74C8, 0xA377AC88, 0x36DFD0D7, 0xA4041CEF, 138, 138, 138 },
-	{ 0x4A4A3A1A, 0x110F0797, 0xF50673B6, 0xB36C0BE0, 0xA4041CEF, 138, 138, 138 },
-};
-static const CoatTag kCoat_suffolkpunch_redchestnut_Vanilla[] = {
-	{ 0x3E83CEA8, 0xEBFD74C8, 0xA377AC88, 0x36DFD0D7, 0xA4041CEF, 201, 194, 134 },
-	{ 0x4A4A3A1A, 0x110F0797, 0xF50673B6, 0xB36C0BE0, 0xA4041CEF, 201, 68, 207 },
-	{ 0x1E1A542F, 0xA178B8E5, 0x8B41FFE8, 0x8662582C, 0xA4041CEF, 188, 188, 188 },
-};
-static const CoatTag kCoat_suffolkpunch_redchestnut_Modded[] = {
-	{ 0x3E83CEA8, 0x686891C5, 0xA377AC88, 0x36DFD0D7, 0xA4041CEF, 158, 158, 138 },
-	{ 0x4A4A3A1A, 0x3C3834FD, 0xF50673B6, 0xB36C0BE0, 0xA4041CEF, 158, 158, 138 },
-	{ 0x1E1A542F, 0xA178B8E5, 0x8B41FFE8, 0x8662582C, 0xA4041CEF, 138, 138, 138 },
-};
-
-static const CoatSet kCoatSets[] = {
-	{ "Death", 0xE7F3880C,
-		kCoat_arabian_rosegreybay_Modded, _countof(kCoat_arabian_rosegreybay_Modded),
-		kCoat_arabian_rosegreybay_Vanilla, _countof(kCoat_arabian_rosegreybay_Vanilla),
-		HorseHair(0xBC8A646E, 0x6ED7F8B9, 71, 71, 71), HorseHair(0x434D6D13, 0x3474D1F0, 47, 47, 47) },
-	{ "Death", 0x7E4DF66E,
-		kCoat_mustang_wildbay_Modded, _countof(kCoat_mustang_wildbay_Modded),
-		kCoat_mustang_wildbay_Vanilla, _countof(kCoat_mustang_wildbay_Vanilla),
-		HorseHair(0xA90EBD77, 0x3474D1F0, 138, 28, 138), HorseHair(0x3378CD6E, 0x3474D1F0, 138, 29, 138) },
-	{ "Famine", 0xB57D0193, nullptr, 0, nullptr, 0,
-		HorseHair(0x287A3C54, 0x0B940125, 138, 138, 138), HorseHair(0x434D6D13, 0x0B940125, 138, 138, 138) },
-	{ "Famine", 0x9FA968B5, nullptr, 0, nullptr, 0,
-		HorseHair(0x287A3C54, 0x0B940125, 138, 138, 138), HorseHair(0x434D6D13, 0x0B940125, 138, 138, 138) },
-	{ "Famine", 0x88D6A59E,
-		kCoat_arabian_black_Modded, _countof(kCoat_arabian_black_Modded),
-		kCoat_arabian_black_Vanilla, _countof(kCoat_arabian_black_Vanilla),
-		HorseHair(0xBC8A646E, 0x6ED7F8B9, 8, 8, 8), HorseHair(0x434D6D13, 0x0B940125, 8, 8, 8) },
-	{ "Famine", 0xF1430568,
-		kCoat_kentuckysaddle_black_Modded, _countof(kCoat_kentuckysaddle_black_Modded),
-		kCoat_kentuckysaddle_black_Vanilla, _countof(kCoat_kentuckysaddle_black_Vanilla),
-		HorseHair(0xF2C450E1, 0x6ED7F8B9, 138, 138, 138), HorseHair(0x434D6D13, 0x0B940125, 138, 138, 138) },
-	{ "Famine", 0x3C0E4E87,
-		kCoat_norfolkroadster_black_Modded, _countof(kCoat_norfolkroadster_black_Modded),
-		kCoat_norfolkroadster_black_Vanilla, _countof(kCoat_norfolkroadster_black_Vanilla),
-		HorseHair(0x287A3C54, 0x0B940125, 138, 138, 138), HorseHair(0x434D6D13, 0x0B940125, 138, 138, 138) },
-	{ "Famine", 0x88828382,
-		kCoat_turkoman_black_Modded, _countof(kCoat_turkoman_black_Modded),
-		kCoat_turkoman_black_Vanilla, _countof(kCoat_turkoman_black_Vanilla),
-		HorseHair(0xBC8A646E, 0x6ED7F8B9, 8, 8, 8), HorseHair(0x434D6D13, 0x0B940125, 8, 8, 8) },
-	{ "Famine", 0x2FD9844A,
-		kCoat_shire_ravenblack_Modded, _countof(kCoat_shire_ravenblack_Modded),
-		kCoat_shire_ravenblack_Vanilla, _countof(kCoat_shire_ravenblack_Vanilla),
-		HorseHair(0x850C7577, 0x3474D1F0, 138, 138, 138), HorseHair(0x434D6D13, 0x3474D1F0, 138, 138, 138) },
-	{ "Pestilence", 0xC8DA3400,
-		kCoat_arabian_white_Modded, _countof(kCoat_arabian_white_Modded),
-		kCoat_arabian_white_Vanilla, _countof(kCoat_arabian_white_Vanilla),
-		HorseHair(0x287A3C54, 0x3474D1F0, 99, 99, 18), HorseHair(0x434D6D13, 0x3474D1F0, 99, 99, 18) },
-	{ "Pestilence", 0xF867D7E4, nullptr, 0, nullptr, 0,
-		HorseHair(0xBC8A646E, 0x660D197B, 99, 195, 99), HorseHair(0x434D6D13, 0x3474D1F0, 99, 195, 99) },
-	{ "War", 0xA52D4FC0,
-		kCoat_arabian_redchestnut_Modded, _countof(kCoat_arabian_redchestnut_Modded),
-		kCoat_arabian_redchestnut_Vanilla, _countof(kCoat_arabian_redchestnut_Vanilla),
-		HorseHair(0xBC8A646E, 0x6ED7F8B9, 138, 138, 138), HorseHair(0x434D6D13, 0x0B940125, 138, 138, 138) },
-	{ "War", 0x9B099788,
-		kCoat_suffolkpunch_redchestnut_Modded, _countof(kCoat_suffolkpunch_redchestnut_Modded),
-		kCoat_suffolkpunch_redchestnut_Vanilla, _countof(kCoat_suffolkpunch_redchestnut_Vanilla),
-		HorseHair(0xA90EBD77, 0x0B940125, 138, 138, 138), HorseHair(0x434D6D13, 0x0B940125, 138, 138, 138) },
+struct HorseShapeValue { int id; float value; };
+static constexpr HorseShapeValue kLeanHorse[] = {
+	{ 60649, -0.92f }, { 26839, -1.24f }, { 15833, -1.58f }
 };
 
 struct CoatState
 {
 	Ped ped;
 	DWORD model;
-	const CoatSet *coatSet;
+	CoatSet coatSet;
+	ApocalypseLook look;
 	DWORD lastApplied;
+	DWORD hoovesPausedAt;
+	int hoofFx[4], hoofBones[4];
+	bool shapeSaved;
+	float originalShape[_countof(kLeanHorse)];
+	DWORD textureCheck;
+	vector<CoatTag> fallbackTags;
 	bool wasVisible;
 	bool refreshPending;
 	bool triedDirectTint;
 	vector<CoatTag> originalTags, moddedTags;
 };
 static vector<CoatState> g_coatStates;
-
-struct FlamingHoovesState { Ped ped; DWORD model; };
-static vector<FlamingHoovesState> g_flamingHoovesStates;
 
 static int CollectHorseCandidates(Ped candidates[64]);
 static Ped g_stableApocalypsePreview = 0;
@@ -7617,88 +7991,125 @@ static Ped FindStableApocalypsePreview(bool inStable)
 	return eligible ? preview : 0;
 }
 
-static const ApocalypseHorseEntry *FindApocalypseVisualHorse(Ped ped, DWORD *realModel = nullptr)
+static const CoatSet *FindApocalypseVisualHorse(Ped ped, ApocalypseLook *look = nullptr)
 {
 	if (ped != 0 && ped == g_stableApocalypsePreview) ped = SlotPed(0);
-	return FindApocalypseHorse(ped, realModel);
+	return FindApocalypseHorse(ped, nullptr, nullptr, look);
 }
 
-static void SetFlamingHooves(Ped ped, bool enabled)
+namespace WarHooves
 {
-    invoke<Void>(0x1913FE4CBF41C463ull, ped, 207, enabled);
-}
+	static constexpr Hash core = joaat_hash("core");
+	static bool requested = false;
+	static DWORD requestedAt = 0;
 
-static void UpdateApocalypseFlamingHooves(const Ped horses[], int count)
-{
-	for (size_t i = 0; i < g_flamingHoovesStates.size();)
+	static void Stop(CoatState &state)
 	{
-		const FlamingHoovesState &state = g_flamingHoovesStates[i];
-		const bool sameModel = ENTITY::DOES_ENTITY_EXIST(state.ped) &&
-			ENTITY::GET_ENTITY_MODEL(state.ped) == state.model;
-		const ApocalypseHorseEntry *entry = sameModel && g_apocalypseVisuals ?
-			FindApocalypseVisualHorse(state.ped) : nullptr;
-		if (entry && entry->name == "War")
+		for (int &fx : state.hoofFx)
 		{
-			i++;
-			continue;
+			if (fx && GRAPHICS::DOES_PARTICLE_FX_LOOPED_EXIST(fx)) GRAPHICS::STOP_PARTICLE_FX_LOOPED(fx, FALSE);
+			fx = 0;
 		}
-
-		if (sameModel) SetFlamingHooves(state.ped, false);
-		g_flamingHoovesStates.erase(g_flamingHoovesStates.begin() + i);
 	}
 
-	if (g_apocalypseVisuals == 0) return;
-
-	for (int i = 0; i < count; i++)
+	static void Release()
 	{
-		const Ped ped = horses[i];
-		const ApocalypseHorseEntry *entry = FindApocalypseVisualHorse(ped);
-		if (!entry || entry->name != "War") continue;
+		if (!requested) return;
+		invoke<Void>(0xF20866829E1C81A2ull, core);
+		requested = false;
+	}
 
-		SetFlamingHooves(ped, true);
-		bool tracked = false;
-		for (const FlamingHoovesState &state : g_flamingHoovesStates)
-			if (state.ped == ped) { tracked = true; break; }
-		if (!tracked) g_flamingHoovesStates.push_back({ ped, ENTITY::GET_ENTITY_MODEL(ped) });
+	static bool Ready(DWORD now)
+	{
+		if (requested && invoke<BOOL>(0x65BB72F29138F5D6ull, core)) return true;
+		if (!requested || now - requestedAt >= 5000u)
+		{
+			Release();
+			invoke<Void>(0xF2B2353BBC0D4E8Full, core);
+			requested = true;
+			requestedAt = now;
+		}
+		return false;
+	}
+
+	static bool Attach(CoatState &state)
+	{
+		static constexpr int hoofIds[] = { 41404, 16828, 53082, 41274 };
+		static_assert(_countof(hoofIds) == _countof(state.hoofFx), "Hooves");
+		int bones[4];
+		for (int i = 0; i < 4; ++i)
+		{
+			bones[i] = PED::GET_PED_BONE_INDEX(state.ped, hoofIds[i]);
+			if (bones[i] <= 0) return false;
+			for (int j = 0; j < i; ++j)
+				if (bones[i] == bones[j]) return false;
+		}
+		for (int i = 0; i < 4; ++i)
+		{
+			int &fx = state.hoofFx[i];
+			if (fx && GRAPHICS::DOES_PARTICLE_FX_LOOPED_EXIST(fx))
+			{
+				if (state.hoofBones[i] == bones[i]) continue;
+				GRAPHICS::STOP_PARTICLE_FX_LOOPED(fx, FALSE);
+			}
+			state.hoofBones[i] = bones[i];
+			GRAPHICS::USE_PARTICLE_FX_ASSET(const_cast<char *>("core"));
+			fx = GRAPHICS::_START_PARTICLE_FX_LOOPED_ON_ENTITY_BONE(const_cast<char *>("ped_horse_flaming_hoof"),
+				state.ped, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, bones[i], 1.0f, FALSE, FALSE, FALSE);
+			if (!fx) return false;
+		}
+		return true;
+	}
+
+	static void Update(DWORD now)
+	{
+		bool needed = false;
+		for (auto &state : g_coatStates)
+		{
+			if (state.look != ApocalypseLook::War) continue;
+			if (PED::GET_PED_CONFIG_FLAG(state.ped, 207, TRUE))
+				PED::SET_PED_CONFIG_FLAG(state.ped, 207, FALSE);
+			if (ENTITY::IS_ENTITY_DEAD(state.ped) || !PED::_0xA0BC8FAED8CFEB3C(state.ped))
+			{
+				Stop(state);
+				if (now - state.lastApplied >= 1000u) state.refreshPending = true;
+				state.hoovesPausedAt = now;
+				continue;
+			}
+			if (!ENTITY::IS_ENTITY_VISIBLE(state.ped))
+			{
+				Stop(state);
+				continue;
+			}
+			needed = true;
+			if (!Ready(now) || state.refreshPending || now - state.hoovesPausedAt < 200u) continue;
+			if (!Attach(state))
+			{
+				Stop(state);
+				state.hoovesPausedAt = now;
+			}
+		}
+		if (!needed) Release();
+	}
+
+	static void Reset()
+	{
+		for (auto &state : g_coatStates) Stop(state);
+		Release();
 	}
 }
 
-static const CoatSet *FindCoatSet(DWORD model, const char *owner)
+static void ApplyCoatTags(CoatState &state, bool restore)
 {
-	for (size_t i = 0; i < sizeof(kCoatSets) / sizeof(kCoatSets[0]); i++)
-		if (kCoatSets[i].model == model && strcmp(kCoatSets[i].owner, owner) == 0) return &kCoatSets[i];
-	return nullptr;
+	const auto &tags = restore ? state.originalTags : state.moddedTags;
+	if (state.coatSet.scaleFactor > 1.0f)
+		invoke<Void>(0x25ACFC650B65C538, state.ped, restore ? 1.0f : state.coatSet.scaleFactor);
+	for (const auto &t : tags)
+		invoke<Void>(0xBC6DF00D7A4A6819, state.ped, t.drawable, t.albedo,
+			t.normal, t.material, t.palette, t.tint0, t.tint1, t.tint2);
+	invoke<Void>(0xCC8CA3E88256E58F, state.ped, false, true, true, false, false);
 }
 
-static float FindCoatScale(const CoatTag *tags, int n)
-{
-    for (int i = 0; i < n; ++i)
-        if (tags[i].type == scale && tags[i].scaleValue > 0.0f)
-            return tags[i].scaleValue;
-    return 0.0f;
-}
-
-static void ApplyCoatTags(Ped ped, const CoatTag *tags, int n,
-                          const CoatTag *vanillaTags, int nVanilla)
-{
-    const float vanillaScale = FindCoatScale(vanillaTags, nVanilla);
-
-    for (int i = 0; i < n; ++i)
-    {
-        if (tags[i].type == scale)
-        {
-            if (vanillaScale > 0.0f && tags[i].scaleValue > 0.0f)
-                invoke<Void>(0x25ACFC650B65C538, ped, tags[i].scaleValue / vanillaScale);
-            continue;
-        }
-
-        invoke<Void>(0xBC6DF00D7A4A6819, ped, tags[i].drawable, tags[i].albedo,
-                     tags[i].normal, tags[i].material, tags[i].palette,
-                     tags[i].tint0, tags[i].tint1, tags[i].tint2);
-    }
-
-    invoke<Void>(0xCC8CA3E88256E58F, ped, false, true, true, false, false);
-}
 
 static bool CouldBeOwnedSlot(uint32_t model, const SlotInfo *snap)
 {
@@ -7711,6 +8122,17 @@ static bool CouldBeOwnedSlot(uint32_t model, const SlotInfo *snap)
 	}
 	return false;
 }
+static Ped TrackOwnedHorses(Ped playerPed)
+{
+	const Ped saddle = invoke<Ped>(0xB48050D326E9A2F3ull, PLAYER::PLAYER_ID());
+	g_saddleHorse = (saddle && ENTITY::DOES_ENTITY_EXIST(saddle) && !ENTITY::IS_ENTITY_DEAD(saddle)) ? saddle : 0;
+	if (g_saddleHorse) NoteOwnedHorse(g_saddleHorse);
+	const Ped mount = PED::GET_MOUNT(playerPed);
+	if (!mount || !ENTITY::DOES_ENTITY_EXIST(mount)) return 0;
+	if (mount != g_saddleHorse) NoteOwnedHorse(mount);
+	return mount;
+}
+
 static int CollectHorseCandidates(Ped candidates[64])
 {
 	constexpr int maxCandidates = 64;
@@ -7729,21 +8151,11 @@ static int CollectHorseCandidates(Ped candidates[64])
 	Ped playerPed = PLAYER::PLAYER_PED_ID();
 	if (!ENTITY::DOES_ENTITY_EXIST(playerPed)) return 0;
 
-	{
-		Ped saddle = invoke<Ped>(0xB48050D326E9A2F3ull, PLAYER::PLAYER_ID());
-		g_saddleHorse = (saddle != 0 && ENTITY::DOES_ENTITY_EXIST(saddle) && !ENTITY::IS_ENTITY_DEAD(saddle)) ? saddle : 0;
-		if (g_saddleHorse != 0) NoteOwnedHorse(g_saddleHorse);
-	}
-
+	const Ped mount = TrackOwnedHorses(playerPed);
 	SlotInfo snap[kSlots];
 	for (int s = 0; s < kSlots; s++) snap[s] = ReadSlot(s);
 
-	Ped mount = PED::GET_MOUNT(playerPed);
-	if (mount != 0 && ENTITY::DOES_ENTITY_EXIST(mount))
-	{
-		candidates[candidateCount++] = mount;
-		NoteOwnedHorse(mount);
-	}
+	if (mount) candidates[candidateCount++] = mount;
 
 	if (g_saddleHorse != 0)
 	{
@@ -7786,7 +8198,7 @@ static int CollectHorseCandidates(Ped candidates[64])
 	{
 		const uint32_t model = (uint32_t)ENTITY::GET_ENTITY_MODEL(p);
 		for (size_t e = 0; e < g_apocalypseHorses.size(); e++)
-			if (g_apocalypseHorses[e].MatchesModel(model)) return true;
+			if (g_apocalypseHorses[e].FindModel(model)) return true;
 		return CouldBeOwnedSlot(model, snap);
 	};
 
@@ -7815,10 +8227,10 @@ static int CollectHorseCandidates(Ped candidates[64])
 
 static bool ReadCoatTag(Ped ped, int index, CoatTag &tag)
 {
-	return invoke<BOOL>(0xA9C28516A6DC9D56ull, ped, index, &tag.drawable,
-		&tag.albedo, &tag.normal, &tag.material) && tag.drawable != 0 &&
-		invoke<BOOL>(0xE7998FEC53A33BBEull, ped, index, &tag.palette,
-			&tag.tint0, &tag.tint1, &tag.tint2);
+	if (!invoke<BOOL>(0xA9C28516A6DC9D56ull, ped, index, &tag.drawable,
+		&tag.albedo, &tag.normal, &tag.material) || !tag.drawable) return false;
+	invoke<BOOL>(0xE7998FEC53A33BBEull, ped, index, &tag.palette, &tag.tint0, &tag.tint1, &tag.tint2);
+	return true;
 }
 
 enum CoatTintResult { CoatTagsMatch, CoatTintsChanged, CoatRebuildRequired };
@@ -7830,19 +8242,17 @@ static CoatTintResult ApplyLoadedCoatTints(Ped ped, const CoatTag *tags, int cou
 
 	vector<bool> found(count, false);
 	vector<DWORD> categories(count, 0);
-	int remaining = 0;
-	for (int j = 0; j < count; j++)
-		if (tags[j].type == coat) remaining++;
+	int remaining = count;
 
 	for (int i = 0; i < components && remaining > 0; i++)
 	{
-		CoatTag current(coat, 0.0f);
+		CoatTag current = {};
 		if (!ReadCoatTag(ped, i, current)) continue;
 
 		for (int j = 0; j < count; j++)
 		{
 			const CoatTag &expected = tags[j];
-			if (found[j] || expected.type != coat || current.drawable != expected.drawable ||
+			if (found[j] || current.drawable != expected.drawable ||
 				current.albedo != expected.albedo || current.normal != expected.normal ||
 				current.material != expected.material) continue;
 
@@ -7873,21 +8283,136 @@ static CoatTintResult ApplyLoadedCoatTints(Ped ped, const CoatTag *tags, int cou
 	return changed ? CoatTintsChanged : CoatTagsMatch;
 }
 
-static vector<CoatTag> ReadHorseHairTags(Ped ped)
+static bool UpdateLeanHorse(CoatState &state, bool restore)
 {
-	vector<CoatTag> tags;
-	const int count = PED::_GET_NUM_COMPONENT_CATEGORIES_IN_PED(ped);
-	if (count <= 0 || count >= 256) return tags;
+	if (state.coatSet.lean <= 0.0f) return false;
+	if (restore && !state.shapeSaved) return false;
 
-	for (int i = 0; i < count; i++)
+	float current[_countof(kLeanHorse)];
+	for (size_t i = 0; i < _countof(kLeanHorse); ++i)
 	{
-		const DWORD category = (DWORD)PED::_GET_PED_COMPONENT_CATEGORY_BY_INDEX(ped, i);
-		if (category != 0xAA0217AB && category != 0xA63CAE10) continue;
-
-		CoatTag tag(coat, 0.0f);
-		if (ReadCoatTag(ped, i, tag)) tags.push_back(tag);
+		current[i] = PED::_0xFD1BA1EEF7985BB8(state.ped, kLeanHorse[i].id);
+		if (!std::isfinite(current[i]) || fabsf(current[i]) > 10.0f) return false;
 	}
-	return tags;
+
+	bool changed = false;
+	for (size_t i = 0; i < _countof(kLeanHorse); ++i)
+	{
+		if (!state.shapeSaved) state.originalShape[i] = current[i];
+		const float base = state.originalShape[i];
+		const float value = restore ? base : base + (kLeanHorse[i].value - base) * state.coatSet.lean;
+		if (fabsf(current[i] - value) < 0.001f) continue;
+		PED::_0x5653AB26C82938CF(state.ped, kLeanHorse[i].id, value);
+		changed = true;
+	}
+	state.shapeSaved = !restore;
+	return changed;
+}
+
+static bool PrepareCoatTags(CoatState &state, DWORD now)
+{
+	const CoatSet &set = state.coatSet;
+	if (state.model != set.model) return false;
+	const int count = PED::_GET_NUM_COMPONENT_CATEGORIES_IN_PED(state.ped);
+	if (count <= 0 || count >= 256) return false;
+
+	const bool pale = set.style == CoatStyle::Pale;
+	const bool black = set.style == CoatStyle::Black;
+	const bool white = set.style == CoatStyle::White;
+	bool hasHead = false, hasBody = false, hasEyes = false;
+	state.originalTags.reserve(6);
+	state.moddedTags.reserve(6);
+	for (int i = 0; i < count; ++i)
+	{
+		CoatTag tag = {};
+		if (!ReadCoatTag(state.ped, i, tag)) continue;
+		const CoatTag original = tag;
+		const bool head = tag.drawable == 0x3E83CEA8 || tag.drawable == 0x8591E73A || tag.drawable == 0x2C372A0F;
+		const bool body = tag.drawable == 0x4A4A3A1A || tag.drawable == 0x53A5483F || tag.drawable == 0x5D586036;
+		auto tint = [&](int a, int b, int c) {
+			tag.palette = 0xA4041CEF;
+			tag.tint0 = a; tag.tint1 = b; tag.tint2 = c;
+		};
+		if (head || body)
+		{
+			hasHead |= head;
+			hasBody |= body;
+			if (pale) continue;
+			if (black || white)
+			{
+				tag.drawable = head ? 0x2C372A0F : 0x5D586036;
+				tag.normal = head ? 0xFD40F592 : 0x50F43B95;
+				tag.material = head ? 0xDCCE9465 : 0x409566E9;
+				if (black)
+				{
+					tag.albedo = head ? 0x2B5C884B : 0xA1AC42C9;
+					tint(138, 138, 138);
+				}
+				else
+				{
+					tag.albedo = head ? 0x06D1BFB5 : 0x1597BB51;
+					tint(99, 195, 99);
+				}
+			}
+			else if (set.style == CoatStyle::Red)
+			{
+				tag.albedo = head ? 0x686891C5 : 0xA1AC42C9;
+				if (head) tint(88, 88, 138); else tint(88, 187, 171);
+			}
+		}
+		else if (tag.drawable == 0xB45BC8BF)
+		{
+			hasEyes = true;
+			if (!set.iris) continue;
+			if (set.iris != kRedHorseEyes) tag = { tag.drawable, set.iris, tag.normal, tag.material };
+		}
+		else if (tag.drawable == 0x1E1A542F)
+		{
+			if (pale) continue;
+			const int lashes = white ? 63 : 138;
+			tint(lashes, lashes, lashes);
+		}
+		else
+		{
+			if (pale) continue;
+			const DWORD slot = (DWORD)PED::_GET_PED_COMPONENT_CATEGORY_BY_INDEX(state.ped, i);
+			const bool mane = slot == joaat_hash("HORSE_MANES") || tag.drawable == 0xBC8A646E ||
+				tag.drawable == 0x287A3C54 || tag.drawable == 0xA90EBD77 || tag.drawable == 0xF2C450E1 || tag.drawable == 0x850C7577;
+			if (!mane && slot != joaat_hash("HORSE_TAILS") && tag.drawable != 0x434D6D13 && tag.drawable != 0x3378CD6E) continue;
+			if (black) tint(138, 138, 138);
+			else
+			{
+				tag.drawable = mane ? (set.style == CoatStyle::Red ? 0xA90EBD77 : 0x287A3C54) : 0x434D6D13;
+				tag.albedo = 0x3474D1F0;
+				tag.normal = 0xE205E86E;
+				tag.material = 0x74C75769;
+				if (white) tint(99, 99, 18);
+				else tint(176, 176, 31);
+			}
+		}
+		state.originalTags.push_back(original);
+		state.moddedTags.push_back(tag);
+	}
+	if (!hasHead || !hasBody || !hasEyes) return false;
+	if (set.iris == kRedHorseEyes)
+	{
+		state.fallbackTags = state.moddedTags;
+		for (auto &tag : state.moddedTags)
+			if (tag.drawable == 0xB45BC8BF) tag = { tag.drawable, set.iris, tag.normal, tag.material };
+		state.textureCheck = now;
+	}
+	return true;
+}
+
+
+static void CleanApocalypseHorse(Ped horse, bool clearDirt)
+{
+	if (clearDirt)
+	{
+		invoke<Void>(0x6585D955A68452A5ull, horse);
+		invoke<Void>(0xE3144B932DFDFF65ull, horse, 0.0f, -1, TRUE, TRUE);
+	}
+	PED::SET_PED_SWEAT(horse, 0.0f);
 }
 
 static void ApplyApocalypseVisuals(bool inStable)
@@ -7908,37 +8433,38 @@ static void ApplyApocalypseVisuals(bool inStable)
 	const bool selectionChanged = selectedSlot != previousSlot;
 	previousSlot = selectedSlot;
 
-	g_stableApocalypsePreview =
-		FindStableApocalypsePreview(inStable && g_apocalypseVisuals != 0);
+	g_stableApocalypsePreview = FindStableApocalypsePreview(inStable && !g_apocalypseHorses.empty());
 
 	Ped horses[kSlots + 1];
 	for (int slot = 0; slot < kSlots; slot++) horses[slot] = SlotPed(slot);
 	horses[kSlots] = g_stableApocalypsePreview;
 	for (size_t i = 0; i < g_coatStates.size();)
 	{
-		const CoatState &state = g_coatStates[i];
+		CoatState &state = g_coatStates[i];
 		if (ENTITY::DOES_ENTITY_EXIST(state.ped) && ENTITY::GET_ENTITY_MODEL(state.ped) == state.model)
 		{
-			DWORD realModel = 0;
-			const ApocalypseHorseEntry *entry = g_apocalypseVisuals ? FindApocalypseVisualHorse(state.ped, &realModel) : nullptr;
-			const CoatSet &cs = *state.coatSet;
-			if (entry && realModel == cs.model && entry->name == cs.owner)
+			ApocalypseLook look = ApocalypseLook::Death;
+			const auto *active = FindApocalypseVisualHorse(state.ped, &look);
+			if (active && state.look == look && state.coatSet.Matches(*active))
 			{
 				i++;
 				continue;
 			}
 
-			const auto &tags = state.originalTags;
-			if (!tags.empty()) ApplyCoatTags(state.ped, tags.data(), (int)tags.size(), tags.data(), (int)tags.size());
+			WarHooves::Stop(state);
+			UpdateLeanHorse(state, true);
+			ApplyCoatTags(state, true);
+			for (Ped &horse : horses) if (horse == state.ped) horse = 0;
 		}
+		else WarHooves::Stop(state);
 		g_coatStates.erase(g_coatStates.begin() + i);
 	}
 
-	if (g_apocalypseVisuals == 0)
+	if (g_apocalypseHorses.empty())
 	{
+		WarHooves::Release();
 		ResetStableHorseHair(0, now);
 		UpdateStableAppearanceLock(false);
-		UpdateApocalypseFlamingHooves(horses, kSlots);
 		return;
 	}
 
@@ -7947,10 +8473,11 @@ static void ApplyApocalypseVisuals(bool inStable)
 	{
 		const Ped ped = horses[i];
 		const bool selectedHorse = i == selectedSlot || (i == kSlots && selectedSlot == 0);
-		DWORD realModel = 0;
-		const ApocalypseHorseEntry *entry = FindApocalypseVisualHorse(ped, &realModel);
-		if (!entry) continue;
-		if (i == 0 && inStable)
+		ApocalypseLook look = ApocalypseLook::Death;
+		const CoatSet *cs = FindApocalypseVisualHorse(ped, &look);
+		if (!cs) continue;
+		const bool war = look == ApocalypseLook::War;
+		if (i == 0 && inStable && cs->style != CoatStyle::Pale)
 		{
 			stableHorse = ped;
 			lastStableHorse = now;
@@ -7961,6 +8488,7 @@ static void ApplyApocalypseVisuals(bool inStable)
 			if (tracked.ped == ped) { state = &tracked; break; }
 
 		const bool visible = inStable && ENTITY::IS_ENTITY_VISIBLE(ped);
+		if (inStable) CleanApocalypseHorse(ped, visible || selectedHorse || i == kSlots || !state);
 		const bool checkCoat = inStable || (exiting && i == 0);
 		const DWORD reapplyMs = checkCoat ? (selectedHorse ? 16 : 32) : 1000;
 		if (state)
@@ -7969,49 +8497,54 @@ static void ApplyApocalypseVisuals(bool inStable)
 				(visible && !state->wasVisible))
 				state->refreshPending = true;
 			state->wasVisible = visible;
+			if (war && !checkCoat && !state->refreshPending && state->fallbackTags.empty()) continue;
 			if (!state->refreshPending && now - state->lastApplied < reapplyMs) continue;
 		}
 		CoatState pending = {};
 		if (!state)
 		{
 			const DWORD model = ENTITY::GET_ENTITY_MODEL(ped);
-			const CoatSet *cs = FindCoatSet(realModel, entry->name.c_str());
-			if (!cs || !PED::_0xA0BC8FAED8CFEB3C(ped)) continue;
+			if (!PED::_0xA0BC8FAED8CFEB3C(ped)) continue;
 
 			pending.ped = ped;
 			pending.model = model;
-			pending.coatSet = cs;
+			pending.coatSet = *cs;
+			pending.look = look;
 			pending.wasVisible = visible;
-			pending.originalTags = ReadHorseHairTags(ped);
-			if (model == realModel && cs->nModded)
-			{
-				pending.originalTags.insert(pending.originalTags.end(), cs->vanilla, cs->vanilla + cs->nVanilla);
-				pending.moddedTags.assign(cs->modded, cs->modded + cs->nModded);
-			}
-			pending.moddedTags.push_back(cs->mane);
-			pending.moddedTags.push_back(cs->tail);
+			if (!PrepareCoatTags(pending, now)) continue;
 			state = &pending;
 		}
 
+		if (state != &pending && !PED::_0xA0BC8FAED8CFEB3C(ped)) continue;
+		if (state != &pending && !state->fallbackTags.empty() && now - state->textureCheck >= 2200u)
+		{
+			const auto eye = find_if(state->moddedTags.begin(), state->moddedTags.end(),
+				[](const CoatTag &tag) { return tag.drawable == 0xB45BC8BF; });
+			if (eye != state->moddedTags.end() && ApplyLoadedCoatTints(ped, &*eye, 1, false) == CoatRebuildRequired)
+			{
+				state->moddedTags.swap(state->fallbackTags);
+				state->refreshPending = true;
+			}
+			state->fallbackTags.clear();
+		}
 		const CoatTag *moddedTags = state->moddedTags.data();
 		const int moddedCount = (int)state->moddedTags.size();
-		const CoatTag *vanillaTags = state->originalTags.data();
-		const int vanillaCount = (int)state->originalTags.size();
-		const CoatTintResult tint = checkCoat ?
+		const CoatTintResult tint = !moddedCount ? CoatTagsMatch : (checkCoat || state != &pending) ?
 			ApplyLoadedCoatTints(ped, moddedTags, moddedCount, !state->triedDirectTint) :
 			CoatRebuildRequired;
-		if (tint == CoatRebuildRequired)
+		if (war && (state == &pending || state->refreshPending || tint == CoatRebuildRequired))
 		{
-			if (checkCoat && !PED::_0xA0BC8FAED8CFEB3C(ped)) continue;
-			ApplyCoatTags(ped, moddedTags, moddedCount, vanillaTags, vanillaCount);
+			WarHooves::Stop(*state);
+			state->hoovesPausedAt = now;
 		}
+		const bool shapeChanged = (state == &pending || state->refreshPending || tint == CoatRebuildRequired) &&
+			UpdateLeanHorse(*state, false);
+		if (tint == CoatRebuildRequired || shapeChanged)
+			ApplyCoatTags(*state, false);
 		else
 		{
-			const float moddedScale = FindCoatScale(moddedTags, moddedCount);
-			const float vanillaScale = FindCoatScale(vanillaTags, vanillaCount);
-			if (moddedScale > 0.0f && vanillaScale > 0.0f)
-				invoke<Void>(0x25ACFC650B65C538, ped, moddedScale / vanillaScale);
-
+			if (cs->scaleFactor > 1.0f && (state == &pending || state->refreshPending || checkCoat))
+				invoke<Void>(0x25ACFC650B65C538, ped, cs->scaleFactor);
 			state->triedDirectTint = tint == CoatTintsChanged;
 		}
 		state->lastApplied = now;
@@ -8020,26 +8553,61 @@ static void ApplyApocalypseVisuals(bool inStable)
 	}
 
 	UpdateStableAppearanceLock(ResetStableHorseHair(stableHorse, now));
-	UpdateApocalypseFlamingHooves(horses, kSlots + 1);
+	WarHooves::Update(now);
 }
 
-static void ApplyApocalypseAlwaysCleanCalm()
+static void UpdateApocalypseMountProtection(Ped mount)
 {
-	Ped candidates[64];
-	int candidateCount = CollectHorseCandidates(candidates);
-
-	for (int i = 0; i < candidateCount; i++)
+	constexpr int disableShockingEvents = 113;
+	static Ped previous = 0;
+	static DWORD model = 0;
+	static bool restoreShockingEvents = false;
+	if (previous != mount)
 	{
-		Ped horse = candidates[i];
-		if (!ENTITY::DOES_ENTITY_EXIST(horse) || ENTITY::IS_ENTITY_DEAD(horse)) continue;
-		if (!FindApocalypseHorse(horse)) continue;
-
-		invoke<Void>(0x6585D955A68452A5ull, horse);
-		PED::CLEAR_PED_WETNESS(horse);
-		invoke<Void>(0xE3144B932DFDFF65ull, horse, 0.0f, -1, TRUE, TRUE);
-		PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(horse, TRUE);
-		AUDIO::SET_ANIMAL_MOOD(horse, 0);
+		if (previous && ENTITY::DOES_ENTITY_EXIST(previous) && !ENTITY::IS_ENTITY_DEAD(previous) &&
+			ENTITY::GET_ENTITY_MODEL(previous) == model)
+		{
+			PLAYER::_0x506CE71FB6E8CF5E(previous, 0);
+			PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(previous, FALSE);
+			if (restoreShockingEvents) PED::SET_PED_CONFIG_FLAG(previous, disableShockingEvents, FALSE);
+		}
+		previous = mount;
+		if (mount)
+		{
+			model = ENTITY::GET_ENTITY_MODEL(mount);
+			restoreShockingEvents = !PED::GET_PED_CONFIG_FLAG(mount, disableShockingEvents, TRUE);
+		}
 	}
+	if (!mount) return;
+	PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(mount, TRUE);
+	PED::SET_PED_CONFIG_FLAG(mount, disableShockingEvents, TRUE);
+	PLAYER::_0x506CE71FB6E8CF5E(mount, 0x7FFFFFFF);
+}
+
+static void ApplyApocalypseAlwaysCleanCalm(bool refresh, bool inStable)
+{
+	constexpr int fear = 1, agitation = 3;
+	constexpr int disableTriggers = 49, disableAgitation = 53, disableHorseEvasion = 317, suppressHorseFlee = 360;
+	static Ped active[kSlots] = {};
+	const Ped player = refresh && !inStable ? PLAYER::PLAYER_PED_ID() : 0;
+	const Ped mount = player && PED::IS_PED_ON_MOUNT(player) ? PED::GET_MOUNT(player) : 0;
+	Ped protectedMount = 0;
+	for (int slot = 0; slot < kSlots; ++slot)
+	{
+		const Ped horse = SlotPed(slot);
+		if (refresh) active[slot] = horse && FindApocalypseHorse(horse) ? horse : 0;
+		if (!horse || active[slot] != horse || !ENTITY::DOES_ENTITY_EXIST(horse) || ENTITY::IS_ENTITY_DEAD(horse)) continue;
+		if (horse == mount) protectedMount = horse;
+		if (refresh) AUDIO::SET_ANIMAL_MOOD(horse, 0);
+		if (!inStable) CleanApocalypseHorse(horse, refresh);
+		PED::SET_PED_RESET_FLAG(horse, disableTriggers, TRUE);
+		PED::SET_PED_RESET_FLAG(horse, disableAgitation, TRUE);
+		PED::SET_PED_RESET_FLAG(horse, disableHorseEvasion, TRUE);
+		PED::SET_PED_RESET_FLAG(horse, suppressHorseFlee, TRUE);
+		PED::_0x06D26A96CA1BCA75(horse, fear, 0.0f, 0);
+		PED::_0x06D26A96CA1BCA75(horse, agitation, 0.0f, 0);
+	}
+	if (refresh) UpdateApocalypseMountProtection(protectedMount);
 }
 
 static const char *const kBreedVariants[] = {
@@ -8218,7 +8786,7 @@ static const HorseName *HorseNameOf(uint32_t model)
 				if (!strcmp(kBreedVariants[i], kModelOverride[k][0])) model = kModelOverride[k][1];
 			AddHorseName(model, kBreedVariants[i]);
 		}
-		for (size_t i = 0; i < sizeof(kOnlineModels) / sizeof(kOnlineModels[0]); i++) AddHorseName(kOnlineModels[i], "");
+		for (const auto &horse : kOnlineModels) AddHorseName(horse.name, "");
 		for (size_t i = 0; i < g_customStats.size(); i++) AddHorseName("A_C_HORSE_" + g_customStats[i].breed, g_customStats[i].breed);
 		g_horseNamesDirty = false;
 	}
@@ -8327,133 +8895,16 @@ static void ShowMountedHorseOnReveal(DWORD now)
 	lastShown = now;
 }
 
-static bool MissingMountBody(Ped horse, int count)
-{
-	if (count == 0) return true;
-	if (count < 0 || count >= 256) return false;
-	bool known = false;
-	for (int i = 0; i < count; ++i)
-	{
-		const Hash category = (Hash)PED::_GET_PED_COMPONENT_CATEGORY_BY_INDEX(horse, i);
-		if (category == joaat_hash("HORSE_BODIES") || category == joaat_hash("HORSE_HEADS"))
-		{
-			Hash drawable = 0, albedo = 0, normal = 0, material = 0;
-			if (!invoke<BOOL>(0xA9C28516A6DC9D56ull, horse, i, &drawable, &albedo, &normal, &material) || drawable)
-				return false;
-			known = true;
-		}
-		else if (category == joaat_hash("HORSE_MANES") || category == joaat_hash("HORSE_TAILS") ||
-			category == joaat_hash("HORSE_SADDLES") || category == joaat_hash("HORSE_SADDLEBAGS"))
-			known = true;
-	}
-	return known;
-}
-
-struct MountIssue
-{
-	Ped horse;
-	Hash model;
-	DWORD since;
-	bool incomplete, refreshed, rebuilt;
-};
-
-static bool UpdateMountAppearance(Ped horse, Hash model, DWORD now, MountIssue &issue)
-{
-	const bool hidden = !ENTITY::IS_ENTITY_VISIBLE(horse);
-	const bool transparent = ENTITY::GET_ENTITY_ALPHA(horse) == 0;
-	const bool ready = PED::_0xA0BC8FAED8CFEB3C(horse) != FALSE;
-	const int components = PED::_GET_NUM_COMPONENT_CATEGORIES_IN_PED(horse);
-	const bool missing = ready ? MissingMountBody(horse, components) : components == 0;
-	const bool incomplete = !ready || missing;
-	if (!hidden && !transparent && !incomplete) { issue = {}; return true; }
-	if (issue.horse != horse || issue.model != model || issue.incomplete != incomplete)
-		issue = {horse, model, now, incomplete, false, false};
-	const DWORD elapsed = now - issue.since;
-	const bool restore = issue.refreshed && !issue.rebuilt && incomplete && elapsed >= 5000u;
-	if ((!issue.refreshed && elapsed >= 2000u) || restore)
-	{
-		if (hidden) ENTITY::SET_ENTITY_VISIBLE(horse, TRUE);
-		if (transparent) ENTITY::RESET_ENTITY_ALPHA(horse);
-		if (restore)
-		{
-			const Hash outfit = (Hash)PED::_0x30569F348D126A5A(horse);
-			if (outfit && PED::_0xC0E880B7A441164D(outfit, model))
-				PED::_0x1902C4CFCC5BE57C(horse, outfit);
-			else
-			{
-				const int presets = (int)PED::_0x10C70A515BC03707(horse);
-				if (presets == 1 || (missing && presets > 1))
-					PED::_0x77FF8D35EEC6BBC4(horse, 0, FALSE);
-			}
-			issue.rebuilt = true;
-		}
-		if (incomplete)
-		{
-			PED::_0xAAB86462966168CE(horse, FALSE);
-			PED::_0xCC8CA3E88256E58F(horse, FALSE, TRUE, TRUE, FALSE, FALSE);
-		}
-		issue.refreshed = true;
-	}
-	return false;
-}
-
-static void RecoverInvisibleMounts(const Ped *candidates, int count, bool shop)
-{
-	static vector<MountIssue> pending;
-	static DWORD lastCheck = 0;
-	const DWORD now = GAMEPLAY::GET_GAME_TIMER();
-	if (now - lastCheck > 1250u) pending.clear();
-	lastCheck = now;
-	if (shop || g_donorMode || UI::IS_PAUSE_MENU_ACTIVE() || GAMEPLAY::GET_MISSION_FLAG() ||
-		!CAM::IS_SCREEN_FADED_IN() || !PLAYER::IS_PLAYER_CONTROL_ON(PLAYER::PLAYER_ID()))
-	{
-		pending.clear();
-		return;
-	}
-
-	vector<MountIssue> current;
-	const Ped player = PLAYER::PLAYER_PED_ID();
-	if (!ENTITY::DOES_ENTITY_EXIST(player)) { pending.clear(); return; }
-	const Vector3 pos = ENTITY::GET_ENTITY_COORDS(player, TRUE, TRUE);
-	for (int i = -1; i < count; ++i)
-	{
-		const Ped rider = i < 0 ? player : candidates[i];
-		if (i >= 0 && (rider == player || !ENTITY::DOES_ENTITY_EXIST(rider))) continue;
-		if (!PED::IS_PED_ON_MOUNT(rider)) continue;
-		if (i >= 0 && (!PED::IS_PED_HUMAN(rider) || PED::IS_PED_A_PLAYER(rider) || ENTITY::IS_ENTITY_DEAD(rider) || ENTITY::IS_ENTITY_A_MISSION_ENTITY(rider) ||
-			!ENTITY::IS_ENTITY_ON_SCREEN(rider) || !ENTITY::IS_ENTITY_VISIBLE(rider) ||
-			ENTITY::GET_ENTITY_ALPHA(rider) <= 0)) continue;
-
-		const Ped horse = PED::GET_MOUNT(rider);
-		if (!horse || horse == g_saddleHorse || !ENTITY::DOES_ENTITY_EXIST(horse) ||
-			ENTITY::IS_ENTITY_DEAD(horse) || ENTITY::IS_ENTITY_A_MISSION_ENTITY(horse) ||
-			invoke<Ped>(0xB676EFDA03DADA52ull, horse, FALSE) != rider) continue;
-		const Hash model = ENTITY::GET_ENTITY_MODEL(horse);
-		if (!invoke<BOOL>(0x772A1969F649E902ull, model)) continue;
-		const Vector3 at = ENTITY::GET_ENTITY_COORDS(horse, TRUE, TRUE);
-		const float dx = at.x - pos.x, dy = at.y - pos.y, dz = at.z - pos.z;
-		if (dx * dx + dy * dy + dz * dz > 30.0f * 30.0f) continue;
-
-		if ((rider != player && find(g_ownedHorsePeds.begin(), g_ownedHorsePeds.end(), horse) != g_ownedHorsePeds.end()) ||
-			any_of(g_spawnedPeds.begin(), g_spawnedPeds.end(), [horse](const SpawnedPed &p) { return p.ped == horse; })) continue;
-		bool owned = false;
-		for (int slot = 0; slot < kSlots; slot++)
-			if (SlotPed(slot) == horse) { owned = true; break; }
-		if (owned) continue;
-
-		MountIssue issue = {};
-		for (const auto &old : pending)
-			if (old.horse == horse && old.model == model) { issue = old; break; }
-		if (!UpdateMountAppearance(horse, model, now, issue)) current.push_back(issue);
-	}
-	pending.swap(current);
-}
-
 static void ApplyOnlineStats(bool shop)
 {
 	static DWORD last = 0;
 	DWORD now = GetTickCount();
-	if (now - last < (shop ? 150u : 500u)) return;
+	if (now - last < (shop ? 150u : 500u))
+	{
+		const Ped player = PLAYER::PLAYER_PED_ID();
+		if (ENTITY::DOES_ENTITY_EXIST(player)) TrackOwnedHorses(player);
+		return;
+	}
 	last = now;
 
 	for (size_t i = 0; i < g_perfectHorseOriginalStats.size();)
@@ -8468,7 +8919,6 @@ static void ApplyOnlineStats(bool shop)
 
 	Ped candidates[64];
 	const int count = CollectHorseCandidates(candidates);
-	RecoverInvisibleMounts(candidates, count, shop);
 	for (int i = 0; i < count; i++)
 	{
 		Ped ped = candidates[i];
@@ -9161,338 +9611,7 @@ void OnlineHorses_Init()
 		if (!s.ok || s.state > 2) return;
 	}
 
-	for (const char *name : kOnlineModels)
-		g_online.push_back({ Joaat(name), BreedOf(name), name });
-
 	g_enabled = true;
-}
-
-namespace MangyBackup
-{
-	constexpr uint32_t walker = joaat_hash("A_C_HORSE_TENNESSEEWALKER_CHESTNUT");
-	constexpr uint32_t walkerBreed = joaat_hash("BREED_TENNESSEEWALKER_CHESTNUT");
-	constexpr int primary = kHorsePedArray + 1;
-	constexpr int request = primary + 24;
-	constexpr int bond = 372;
-	constexpr int saddleSlot = 40 + 1095 + 3054;
-
-	static bool empty = false, opening = false;
-	static Ped candidate = 0;
-	static const Donor *loading = nullptr;
-	static DWORD started = 0;
-
-	struct Replacement
-	{
-		const Donor *target = nullptr;
-		Ped old = 0;
-		DWORD sent = 0;
-		uint32_t previous[6] = {};
-	};
-	static Replacement pending;
-
-	static void Begin()
-	{
-		pending = {};
-		candidate = 0;
-		loading = nullptr;
-		started = 0;
-		opening = g_horseMangyBackup;
-		if (!opening) empty = false;
-	}
-
-	static Ped Active()
-	{
-		return invoke<Ped>(0x46FA0AE18F4C7FA9ull, PLAYER::PLAYER_ID());
-	}
-
-	static const Donor *PickMurfree()
-	{
-		SlotInfo slots[kSlots];
-		if (!ReadOnlineSlots(slots)) return nullptr;
-		const Donor *available[3] = {};
-		int count = 0;
-		for (int d = DONOR_1; d <= DONOR_3; ++d)
-		{
-			const Donor &option = kDonors[d];
-			if ((loading && loading != &option) || g_map[d].valid || g_liveHorse[d] >= 0) continue;
-			bool occupied = false;
-			for (int i = 1; i < kSlots; ++i)
-			{
-				if (slots[i].state && (slots[i].model == option.model || slots[i].breed == option.breed))
-				{
-					occupied = true;
-					break;
-				}
-			}
-			if (!occupied) available[count++] = &option;
-		}
-		if (!count) return nullptr;
-		return available[count == 1 ? 0 : rand() % count];
-	}
-
-	static bool FreeWalker(Ped horse)
-	{
-		const Ped player = PLAYER::PLAYER_PED_ID();
-		if (!player || !horse || !ENTITY::DOES_ENTITY_EXIST(horse) || ENTITY::IS_ENTITY_DEAD(horse) ||
-			ENTITY::GET_ENTITY_MODEL(horse) != walker ||
-			invoke<Ped>(0xB48050D326E9A2F3ull, PLAYER::PLAYER_ID()) == horse ||
-			invoke<Ped>(0xB676EFDA03DADA52ull, horse, FALSE) != 0 ||
-			(PED::IS_PED_ON_MOUNT(player) && PED::GET_MOUNT(player) == horse)) return false;
-		for (int i = 1; i < kSlots; ++i)
-		{
-			uint32_t other = 0;
-			if (!RdG(primary + i * kHorsePedStride, other) || other == uint32_t(horse)) return false;
-		}
-		return true;
-	}
-
-	static bool Unregistered()
-	{
-		uint32_t status = 0, time = 0, date = 0, saddle = 0;
-		if (!RdG(GIdx(0, 11), status) || status ||
-			!RdG(GIdx(0, 12), time) || time != UINT32_MAX ||
-			!RdG(GIdx(0, 13), date) || date != uint32_t(-15) ||
-			!RdG(saddleSlot, saddle)) return false;
-		if (saddle == 5)
-		{
-			uint32_t previous = 0, lost = 0;
-			return RdG(GIdx(5, kFState), previous) && previous == 1 &&
-				RdG(GIdx(5, 11), lost) && (lost == 1 || lost == 2);
-		}
-		if (saddle != UINT32_MAX) return false;
-		SatchelTrimInventory inventory;
-		Satchel_ReadTrimInventory(inventory);
-		return inventory.ready && ITEMS::_0x033EE4B89F3AC545(kSatchelStoryInventory,
-			inventory.characterGuid, joaat_hash("SLOTID_ACTIVE_HORSE")) == 0;
-	}
-
-	static bool HasDefaultName()
-	{
-		uint32_t first = 0;
-		if (!RdG(GIdx(0, 0), first)) return false;
-		if (!(first & 0xFFu)) return true;
-		const string name = ReadName(0);
-		if (name.empty()) return false;
-		return SameName(name, DefaultHorseName()) || SameName(name, "Tennessee Walker") ||
-			SameName(name, LocalizedBreedName("TENNESSEEWALKER_CHESTNUT_BREED"));
-	}
-
-	static bool IsProtected(Ped horse)
-	{
-		if (!HasDefaultName()) return true;
-		if (g_map[DONOR_4].valid && g_map[DONOR_4].ownerSlot == 0) return true;
-		uint32_t mode = 0;
-		const bool shop = SCRIPT::_GET_NUMBER_OF_INSTANCES_OF_SCRIPT_WITH_NAME_HASH(joaat_hash("shop_horse_shop_sp")) > 0;
-		if (shop && (!RdG(kAcceptedHorseShop, mode) || mode == 0 || StableShopUiActive())) return true;
-
-		uint32_t rank = 0, bits = 0, saddle = 0;
-		if (!RdG(GIdx(0, bond), rank) || !RdG(GIdx(0, bond + 1), bits) ||
-			!RdG(saddleSlot, saddle)) return true;
-		float points;
-		memcpy(&points, &bits, sizeof(points));
-		const int initial = invoke<int>(0x94A7F191DB49A44Dull, walker, 7, 1);
-		const int liveRank = horse ? int(ATTRIBUTE::_0xA4C8E23E29040DE0(horse, 7)) : -1;
-		if (rank > 1 || (horse && (liveRank < 0 || liveRank > 1))) return true;
-		const bool reloaded = horse && opening && empty && (saddle == UINT32_MAX || saddle == 5);
-		if (reloaded) return !(points >= 0.f && points < float(invoke<int>(0x94A7F191DB49A44Dull, walker, 7, 2)));
-		return rank != 1 || points != float(initial);
-	}
-
-	static void Stop()
-	{
-		if (loading && !pending.old) STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED(loading->model);
-		candidate = 0;
-		loading = nullptr;
-		started = 0;
-		empty = opening = false;
-	}
-
-	static void Cancel()
-	{
-		if (!pending.old)
-		{
-			pending = {};
-			return;
-		}
-		const Donor &target = *pending.target;
-		uint32_t ped = 0, flags = 0;
-		const auto slot = ReadSlot(0);
-		if (slot.ok && slot.state == 1 && slot.model == target.model && slot.breed == target.breed &&
-			RdG(primary, ped) && (!ped || ped == uint32_t(pending.old)) &&
-			RdG(request, flags) && (flags & ~1u) == pending.previous[5] &&
-			ENTITY::DOES_ENTITY_EXIST(pending.old))
-		{
-			WrG(request, pending.previous[5]);
-			for (int i = 0; i < 5; ++i) WrG(primary + 19 + i, pending.previous[i]);
-			WrG(primary, pending.old);
-			WritePair(0, walkerBreed, walker);
-		}
-		if (!loading) STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED(target.model);
-		pending = {};
-	}
-
-	static void Queue(Ped horse, DWORD now)
-	{
-		const Vector3 pos = ENTITY::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(horse, 1.6f, 0.f, 0.f);
-		const float coords[] = {pos.x, pos.y, pos.z, ENTITY::GET_ENTITY_HEADING(horse)};
-		Replacement next;
-		next.target = loading;
-		next.old = horse;
-		next.sent = now;
-		for (int i = 0; i < 6; ++i)
-			if (!RdG(primary + 19 + i, next.previous[i])) { Stop(); return; }
-		if ((next.previous[5] & 15u) || SlotPed(0) != horse || Active() != horse ||
-			!WritePair(0, loading->breed, loading->model)) { Stop(); return; }
-
-		pending = next;
-		bool ok = true;
-		for (int i = 0; ok && i < 4; ++i)
-		{
-			uint32_t bits;
-			memcpy(&bits, &coords[i], sizeof(bits));
-			ok = WrG(primary + 19 + i, bits);
-		}
-		if (!ok || !WrG(primary + 23, 0) || !WrG(primary, 0) || !WrG(request, next.previous[5] | 1u))
-		{
-			Cancel();
-			Stop();
-			return;
-		}
-		Stop();
-	}
-
-	static void NameBackup(Ped horse)
-	{
-		if (!g_horseMangyBackup || g_donorMode || g_activeStableIndex >= 0 || !HasDefaultName()) return;
-		const string nickname = LocalizedBreedName("MANGY_BACKUP");
-		if (nickname.empty() || nickname.size() > 31) return;
-		WriteNameForce(0, nickname);
-		if (ReadName(0) != nickname) return;
-		invoke<Void>(0x4A48B6E03BABB4ACull, horse, nickname.c_str());
-	}
-
-	static void Confirm(DWORD now)
-	{
-		const Donor &target = *pending.target;
-		uint32_t ped = 0, flags = 0;
-		if (!RdG(primary, ped)) return;
-		const auto slot = ReadSlot(0);
-		if (!pending.old && slot.ok && (slot.state != 1 || slot.model != target.model || slot.breed != target.breed))
-		{
-			Cancel();
-			return;
-		}
-		if (ped && ped != uint32_t(pending.old) && slot.ok && slot.state == 1 && slot.gender == 1 &&
-			slot.model == target.model && slot.breed == target.breed && Active() == Ped(ped) &&
-			ENTITY::DOES_ENTITY_EXIST(ped) && !ENTITY::IS_ENTITY_DEAD(ped) &&
-			ENTITY::GET_ENTITY_MODEL(ped) == target.model && PED::_0xA0BC8FAED8CFEB3C(ped) &&
-			RdG(request, flags) && !(flags & 1u))
-		{
-			Ped old = pending.old;
-			pending = {};
-			if (old) STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED(target.model);
-			NameBackup(Ped(ped));
-			if (old && !g_donorMode && FreeWalker(old))
-			{
-				ENTITY::SET_ENTITY_AS_MISSION_ENTITY(old, TRUE, TRUE);
-				PED::DELETE_PED(&old);
-			}
-		}
-		else if (now - pending.sent >= (pending.old ? 5000u : 15000u)) Cancel();
-	}
-
-	static void Tick()
-	{
-		if (!g_horseMangyBackup && !pending.target && !candidate) { empty = opening = false; return; }
-		uint32_t state = 0;
-		if (!RdG(GIdx(0, kFState), state)) return;
-		if (state && !empty && !opening && !pending.target && !candidate) return;
-		if (NETWORK::NETWORK_IS_SESSION_ACTIVE() || NETWORK::NETWORK_IS_GAME_IN_PROGRESS())
-		{
-			pending = {};
-			empty = opening = false;
-			candidate = 0;
-			loading = nullptr;
-			started = 0;
-			return;
-		}
-
-		const DWORD now = GetTickCount();
-		if (pending.target)
-		{
-			if (!g_horseMangyBackup && (!pending.old || !SlotPed(0))) Cancel();
-			else Confirm(now);
-			return;
-		}
-		if (!g_horseMangyBackup || g_donorMode || g_activeStableIndex >= 0)
-		{
-			if (candidate) Stop();
-			empty = opening = false;
-			started = 0;
-			return;
-		}
-		uint32_t count = 0, raw = 0, flags = 0;
-		if (!RdG(kArrayHeader, count) || count != kSlots || !RdG(kHorsePedArray, count) ||
-			count != kSlots || !RdG(primary, raw) || !RdG(request, flags)) return;
-		const auto slot = ReadSlot(0);
-		if (!slot.ok || slot.state != state) return;
-		if (!state)
-		{
-			if (candidate) Stop();
-			if (!raw && !(flags & 1u) && !slot.model && !slot.breed && !DLC2::GET_IS_LOADING_SCREEN_ACTIVE())
-			{
-				empty = true;
-				opening = false;
-				started = 0;
-			}
-			return;
-		}
-		if (state != 1 || slot.gender != 1 || slot.model != walker || slot.breed != walkerBreed)
-		{
-			Stop();
-			return;
-		}
-		const Ped horse = Ped(raw);
-		if (horse && opening && DLC2::GET_IS_LOADING_SCREEN_ACTIVE()) return;
-		if (!started) started = now;
-		const Ped active = Active();
-		if (now - started > 5000) { Stop(); return; }
-		if (horse && ((flags & 15u) || active != horse || !ENTITY::DOES_ENTITY_EXIST(horse) ||
-			!PED::_0xA0BC8FAED8CFEB3C(horse))) return;
-		if (!empty && (!opening || !Unregistered())) { Stop(); return; }
-		if (IsProtected(horse)) { Stop(); return; }
-		if (!horse)
-		{
-			if (candidate) { Stop(); return; }
-			if ((flags & 15u) != 1u || (active && ENTITY::DOES_ENTITY_EXIST(active) && !ENTITY::IS_ENTITY_DEAD(active))) return;
-		}
-		else if ((candidate && candidate != horse) || !FreeWalker(horse)) { Stop(); return; }
-
-		const Donor *target = PickMurfree();
-		if (!target) { Stop(); return; }
-		const uint32_t model = target->model;
-		if (!STREAMING::IS_MODEL_IN_CDIMAGE(model) || !STREAMING::IS_MODEL_VALID(model) ||
-			!invoke<BOOL>(0x772A1969F649E902ull, model)) { Stop(); return; }
-
-		if (!horse)
-		{
-			if (!SameHorseSlot(slot, ReadSlot(0)) || !RdG(primary, raw) || raw ||
-				!RdG(request, flags) || (flags & 15u) != 1u) return;
-			if (!WritePair(0, target->breed, model)) { Stop(); return; }
-			pending.target = target;
-			pending.sent = now;
-			Stop();
-			return;
-		}
-
-		if (!candidate)
-		{
-			candidate = horse;
-			loading = target;
-		}
-		STREAMING::REQUEST_MODEL(model, FALSE);
-		if (STREAMING::HAS_MODEL_LOADED(model) && SameHorseSlot(slot, ReadSlot(0))) Queue(horse, now);
-	}
 }
 
 static bool StableShopUiActive()
@@ -9514,8 +9633,11 @@ void OnlineHorses_Tick(StableShopFrame &stable)
 	if (DLC2::GET_IS_LOADING_SCREEN_ACTIVE() || NETWORK::NETWORK_IS_SESSION_ACTIVE() ||
 		NETWORK::NETWORK_IS_GAME_IN_PROGRESS())
 	{
+		OnlineHorsePrices::Update(false);
 		if (!wasLoading)
 		{
+			UpdateApocalypseMountProtection(0);
+			WarHooves::Reset();
 			g_donorMode = false;
 			for (auto &entry : g_map) entry = MapEntry{};
 			g_stallLoaded = false;
@@ -9534,6 +9656,7 @@ void OnlineHorses_Tick(StableShopFrame &stable)
 	if (wasLoading && !PLAYER::IS_PLAYER_PLAYING(PLAYER::PLAYER_ID())) return;
 	OnlineHorses_Init();
 	if (!g_enabled) return;
+	OnlineHorsePrices::Update(true);
 	const bool pause = UI::IS_PAUSE_MENU_ACTIVE() != 0;
 	const DWORD now = GetTickCount();
 	uint32_t mode = UINT32_MAX;
@@ -9553,6 +9676,7 @@ void OnlineHorses_Tick(StableShopFrame &stable)
 	{
 		ApplyStableHudSafe(!pause);
 		ApplyApocalypseVisuals(stable.Active());
+		if (!pause && !wasLoading) ApplyApocalypseAlwaysCleanCalm(false, stable.Active());
 		return;
 	}
 	lastPoll = now;
@@ -9598,7 +9722,7 @@ void OnlineHorses_Tick(StableShopFrame &stable)
 	ApplyApocalypseVisuals(inStable);
 	ApplyOnlineStats(inStable);
 	UpdateApocalypseStableStats(inStable);
-	ApplyApocalypseAlwaysCleanCalm();
+	ApplyApocalypseAlwaysCleanCalm(true, inStable);
 }
 
 void DrawText(float x, float y, char *str)
@@ -10436,6 +10560,775 @@ namespace ShopScript
 			return true;
 		}
 	};
+}
+
+namespace OnlineHorsePrices
+{
+	static constexpr uint32_t clay = joaat_hash("clemenscove");
+	static constexpr uint32_t stable = joaat_hash("shop_horse_shop_sp");
+	static constexpr uint32_t sellCost = 0x30AA1CF3;
+	static scrNativeHandler getModel = nullptr;
+	static bool active = false;
+	static int pendingCents = 0;
+
+	static int BaseCents(uint32_t model)
+	{
+		const auto *horse = FindOnline(model);
+		return horse ? horse->baseCents : 0;
+	}
+
+	static int MappedCents(int donor, Ped ped)
+	{
+		if (donor < 0 || donor >= F_COUNT) return 0;
+		const auto &entry = g_map[donor];
+		const int i = entry.ownerSlot;
+		if (!entry.valid || i < 0 || i >= kSlots || (ped && SlotPed(i) != ped)) return 0;
+		const auto slot = ReadSlot(i);
+		if (!slot.ok || !slot.state || slot.gender != entry.gender) return 0;
+		if (DonorOfPair(slot.breed, slot.model) != donor &&
+			(!ped || slot.model != entry.realModel || slot.breed != entry.realBreed)) return 0;
+		return BaseCents(entry.realModel);
+	}
+
+	struct Binding
+	{
+		uint64_t hash;
+		scrNativeHandler replacement;
+		scrNativeHandler original = nullptr;
+		scrNativeHandler *table = nullptr;
+		uint32_t index = 0;
+
+		void Sync(scrNativeHandler *live, uint32_t count, bool enable, GetNativeHandlerFn lookup)
+		{
+			scrNativeHandler current = nullptr;
+			if (live && table == live && index < count && Satchel_Read(uintptr_t(live + index), current) &&
+				current == replacement)
+			{
+				if (!enable && ShopScript::ExchangeSlot(live + index, replacement, original)) table = nullptr;
+				return;
+			}
+			table = nullptr;
+			if (!live || !enable || !lookup) return;
+			if (!original) original = lookup(hash);
+			if (!original) return;
+			vector<scrNativeHandler> entries(count);
+			if (!Satchel_Read(uintptr_t(live), entries.data(), count * sizeof(*live))) return;
+			for (index = 0; index < count; ++index)
+			{
+				if (entries[index] != original && entries[index] != replacement) continue;
+				if (entries[index] == replacement || ShopScript::ExchangeSlot(live + index, original, replacement))
+					table = live;
+				return;
+			}
+		}
+	};
+
+	static void Bonding(scrNativeCallContext *ctx);
+	static void RoundSale(scrNativeCallContext *ctx);
+	static void SellPrice(scrNativeCallContext *ctx);
+	static Binding rankCall{ 0xA4C8E23E29040DE0ull, Bonding };
+	static Binding roundCall{ 0xF2DB717A73826179ull, RoundSale };
+	static Binding sellCall{ 0x7A62A2EEDE1C3766ull, SellPrice };
+
+	static void Bonding(scrNativeCallContext *ctx)
+	{
+		pendingCents = 0;
+		if (!active || !getModel || !roundCall.table || ctx->m_ArgCount != 2 || !ctx->m_Args ||
+			!ctx->m_ReturnValue || ctx->GetArg<int>(1) != 7) return rankCall.original(ctx);
+
+		uint64_t horse = ctx->m_Args[0], model = 0;
+		rankCall.original(ctx);
+		const int rank = *static_cast<const int *>(ctx->m_ReturnValue);
+		if (!horse || rank < 0 || rank > 4) return;
+		scrNativeCallContext query = {};
+		query.m_ArgCount = 1;
+		query.m_Args = &horse;
+		query.m_ReturnValue = &model;
+		getModel(&query);
+		int base = BaseCents(uint32_t(model));
+		if (!base) base = MappedCents(HorseDonor(uint32_t(model)), Ped(horse));
+		static constexpr int percent[] = { 4, 8, 12, 20, 30 };
+		pendingCents = base * percent[rank] / 100;
+	}
+
+	static void RoundSale(scrNativeCallContext *ctx)
+	{
+		const int price = pendingCents;
+		pendingCents = 0;
+		if (!active || !price || ctx->m_ArgCount != 1 || !ctx->m_Args || !ctx->m_ReturnValue)
+			return roundCall.original(ctx);
+		const float value = float(price);
+		uint64_t arg = 0;
+		memcpy(&arg, &value, sizeof(value));
+		scrNativeCallContext sale = {};
+		sale.m_ArgCount = 1;
+		sale.m_Args = &arg;
+		sale.m_ReturnValue = ctx->m_ReturnValue;
+		roundCall.original(&sale);
+	}
+
+	static void SellPrice(scrNativeCallContext *ctx)
+	{
+		if (!active || !g_donorMode || ctx->m_ArgCount != 3 || !ctx->m_Args || !ctx->m_ReturnValue ||
+			ctx->GetArg<uint32_t>(1) != sellCost) return sellCall.original(ctx);
+		const auto item = ctx->GetArg<uint32_t>(0);
+		int base = 0;
+		for (int d = 0; d < F_COUNT; ++d)
+			if (kDonors[d].item == item) { base = MappedCents(d, 0); break; }
+		auto *out = ctx->GetArg<uint64_t *>(2);
+		if (!base || !out || uint32_t(out[4]) != 10) return sellCall.original(ctx);
+		out[3] = 1;
+		out[5] = ShopScript::kCash;
+		out[6] = uint32_t(base);
+		*static_cast<uint32_t *>(ctx->m_ReturnValue) = 1;
+	}
+
+	static void Update(bool enable)
+	{
+		pendingCents = 0;
+		static ULONGLONG next = 0;
+		if (!enable && !active && !rankCall.table && !roundCall.table && !sellCall.table) return;
+		const auto now = GetTickCount64();
+		if (enable && active && now < next) return;
+		next = now + 100;
+		active = enable;
+		static const auto program = StoryHorseRename::ResolveGetProgram();
+		static const auto lookup = ResolveNativeHandlerLookup();
+		if (!program || !lookup) return;
+		if (enable && !getModel) getModel = lookup(0xDA76A9F39210D365ull);
+
+		scrNativeHandler *table = nullptr;
+		uint32_t count = 0;
+		if (!ShopScript::GetLiveTable(program, clay, table, count)) table = nullptr;
+		roundCall.Sync(table, count, enable && getModel, lookup);
+		rankCall.Sync(table, count, enable && roundCall.table, lookup);
+		if (!ShopScript::GetLiveTable(program, stable, table, count)) table = nullptr;
+		sellCall.Sync(table, count, enable, lookup);
+	}
+}
+
+namespace HorseFence
+{
+	static constexpr uint32_t script = joaat_hash("clemenscove");
+	static constexpr char sellNamed[] = "SHOP_HORSE_FENCE_SELL_NAMED";
+	static constexpr char literal[] = "LITERAL_STRING";
+	static scrNativeHandler format = nullptr;
+	static scrNativeHandler *installed = nullptr;
+	static uint32_t index = 0;
+	static uint64_t nameToken = 0;
+	static string savedName;
+
+	static Ped vendor = 0;
+	static bool visiting = false;
+	static ULONGLONG nextVendor = 0;
+
+	static bool IsClay(Ped ped)
+	{
+		return ped && ENTITY::DOES_ENTITY_EXIST(ped) && ENTITY::GET_ENTITY_MODEL(ped) == clayModel;
+	}
+
+	static bool ClivePresent()
+	{
+		constexpr DWORD cliveModel = joaat_hash("CS_CLIVE");
+		auto present = [&](Ped ped) {
+			if (!ShopHorseExists({ped, cliveModel}) || !ENTITY::IS_ENTITY_VISIBLE(ped) ||
+				PED::IS_PED_DEAD_OR_DYING(ped, TRUE) || PED::IS_PED_FATALLY_INJURED(ped)) return false;
+			const auto pos = ENTITY::GET_ENTITY_COORDS(ped, TRUE, TRUE);
+			const float x = pos.x - 717.0f, y = pos.y + 828.0f, z = pos.z - 50.0f;
+			return x * x + y * y + z * z <= 25.0f * 25.0f;
+		};
+		static Ped clive = 0;
+		static ULONGLONG nextSearch = 0;
+		if (present(clive)) return true;
+		clive = 0;
+		const auto now = GetTickCount64();
+		if (now < nextSearch) return false;
+		nextSearch = now + 500;
+		Ped ped = 0;
+		auto *slot = getStaticPtr("clemenscove", 178 + 23);
+		if (slot && Satchel_Read(uintptr_t(slot), ped) && present(ped))
+		{
+			clive = ped;
+			return true;
+		}
+		int nearby[256];
+		const int count = SafeWorldGetAllPeds(nearby, _countof(nearby));
+		for (int i = 0; i < count && i < int(_countof(nearby)); ++i)
+			if (present(nearby[i]))
+			{
+				clive = nearby[i];
+				return true;
+			}
+		return false;
+	}
+
+	static bool TradeUnlocked()
+	{
+		return WorldMarkers::StoryMissionState(1835011, 19) >= 5 && !GAMEPLAY::GET_MISSION_FLAG() &&
+			SCRIPT::_GET_NUMBER_OF_INSTANCES_OF_SCRIPT_WITH_NAME_HASH(joaat_hash("grays2")) == 0;
+	}
+
+	static bool CanTrade(bool braithwaite)
+	{
+		if (!enabled || !visiting || !IsClay(vendor) || !ENTITY::IS_ENTITY_VISIBLE(vendor) ||
+			PED::IS_PED_DEAD_OR_DYING(vendor, TRUE) || PED::IS_PED_FATALLY_INJURED(vendor) ||
+			PED::IS_PED_INJURED(vendor) || DLC2::GET_IS_LOADING_SCREEN_ACTIVE() || !TradeUnlocked()) return false;
+		const Ped player = PLAYER::PLAYER_PED_ID();
+		if (!player || !ENTITY::DOES_ENTITY_EXIST(player)) return false;
+		const auto p = ENTITY::GET_ENTITY_COORDS(player, TRUE, TRUE);
+		const auto v = ENTITY::GET_ENTITY_COORDS(vendor, TRUE, TRUE);
+		const float dx = p.x - v.x, dy = p.y - v.y, dz = p.z - v.z;
+		return dx * dx + dy * dy + dz * dz <= 6.66f && (!braithwaite || ClivePresent());
+	}
+
+	static Ped FindClay()
+	{
+		Ped ped = 0;
+		auto *slot = getStaticPtr("clemenscove", 178 + 22);
+		if (slot && Satchel_Read(uintptr_t(slot), ped) && IsClay(ped)) return ped;
+		if (IsClay(vendor)) return vendor;
+		int nearby[256];
+		const int count = SafeWorldGetAllPeds(nearby, _countof(nearby));
+		for (int i = 0; i < count && i < int(_countof(nearby)); ++i)
+		{
+			ped = nearby[i];
+			if (!IsClay(ped)) continue;
+			const auto pos = ENTITY::GET_ENTITY_COORDS(ped, TRUE, TRUE);
+			const float x = pos.x - 717.0f, y = pos.y + 828.0f;
+			if (x * x + y * y <= 10000.0f) return ped;
+		}
+		return 0;
+	}
+
+	struct PastureHorse
+	{
+		ShopHorse horse = {};
+		int gender = -1;
+		int point = 0;
+		int offer = -1;
+		vector<HorseEntry> variants;
+		size_t drawn = 0;
+		bool rotate = false;
+		int sex = -1;
+		Ped previous = 0;
+		bool requested = false;
+		bool available = false;
+		bool hadCarryBlock = false;
+		int64_t restock = 0;
+		ULONGLONG nextActivity = 0;
+	};
+	static vector<PastureHorse> pasture;
+	static size_t cursor = 0;
+
+	static constexpr int cannotBeMounted = 136, blockLeading = 300, blockFocus = 301;
+	static constexpr int blockHorsePrompts = 412, blockMountPrompt = 419;
+	static constexpr int blockPlayerEntry = 0, blockCarriables = 34;
+
+	static void SetStockInteractions(Ped ped, bool locked)
+	{
+		TRANSPORT::_0xBA8818212633500A(ped, blockPlayerEntry, locked);
+		for (int flag : {cannotBeMounted, blockLeading, blockFocus, blockHorsePrompts, blockMountPrompt})
+			PED::SET_PED_CONFIG_FLAG(ped, flag, locked);
+		PED::_0xFD6943B6DF77E449(ped, !locked);
+	}
+
+	static void LockStock(PastureHorse &h, bool locked)
+	{
+		constexpr int mount = 1, interact = 5, transfer = 6, lead = 11, block = 0, hide = 1;
+		const Ped ped = h.horse.ped;
+		SetStockInteractions(ped, locked);
+		if (locked) h.hadCarryBlock = ENTITY::_0x808077647856DE62(ped, blockCarriables) != 0;
+		if (!h.hadCarryBlock) ENTITY::_0x18FF3110CF47115D(ped, blockCarriables, locked);
+		const Player player = PLAYER::PLAYER_ID();
+		for (int prompt : {mount, interact, transfer, lead})
+		{
+			PLAYER::_0xA3DB37EDF9A74635(player, ped, prompt, block, locked);
+			PLAYER::_0xA3DB37EDF9A74635(player, ped, prompt, hide, locked);
+		}
+	}
+
+	static void Release(PastureHorse &h)
+	{
+		if (h.requested) STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED(h.horse.model);
+		if (ShopHorseExists(h.horse))
+		{
+			LockStock(h, false);
+			ENTITY::SET_PED_AS_NO_LONGER_NEEDED(&h.horse.ped);
+		}
+		h.horse.ped = 0;
+		h.requested = false;
+		h.available = false;
+		h.nextActivity = 0;
+	}
+
+	static void StartRestock(PastureHorse &h)
+	{
+		if (!h.restock) h.restock = int64_t(TIME::_0x78FD8BE812E436B2()) + 86400;
+		h.available = false;
+	}
+
+	static void OutOfStock(PastureHorse &h)
+	{
+		h.previous = 0;
+		h.sex = -1;
+		h.rotate = true;
+		StartRestock(h);
+		Release(h);
+	}
+
+	struct PasturePoint { float x, y; };
+	static constexpr PasturePoint pasturePoints[] = {
+		{699,-838}, {704,-839}, {709,-838}, {714,-838}, {719,-838},
+		{703,-844}, {708,-843}, {713,-844}, {718,-843}, {723,-844},
+		{706,-848}, {711,-849}, {716,-848}, {721,-849}, {725,-848},
+		{708,-853}, {713,-854}, {718,-853}, {723,-854}, {727,-853},
+		{710,-858}, {715,-859}, {720,-858}, {725,-859}, {729,-858},
+		{712,-863}, {717,-864}, {722,-863}, {728,-864},
+		{715,-869}, {720,-869}, {725,-868}
+	};
+	static constexpr int pointCount = _countof(pasturePoints);
+
+	static bool Inside(const Vector3 &pos)
+	{
+		static constexpr PasturePoint fence[] = {
+			{691,-832}, {724,-832}, {731,-848}, {736,-868}, {724,-876},
+			{716,-877}, {709,-873}, {700,-848}, {691,-839}
+		};
+		bool inside = false;
+		for (size_t i = 0, j = _countof(fence) - 1; i < _countof(fence); j = i++)
+		{
+			const auto &a = fence[i], &b = fence[j];
+			if ((a.y > pos.y) != (b.y > pos.y) &&
+				pos.x < a.x + (pos.y - a.y) * (b.x - a.x) / (b.y - a.y))
+				inside = !inside;
+		}
+		return inside;
+	}
+
+	static bool Taken(Ped ped)
+	{
+		if (invoke<Ped>(0xB676EFDA03DADA52ull, ped, FALSE)) return true;
+		for (int i = 0; i < kSlots; ++i)
+			if (SlotPed(i) == ped) return true;
+		return false;
+	}
+
+	static int StockGender(int offer)
+	{
+		for (const auto &h : pasture)
+			if (h.offer == offer) return h.available ? h.sex : -1;
+		return -1;
+	}
+
+	static Ped StockPed(int offer, DWORD model)
+	{
+		for (const auto &h : pasture)
+		{
+			if (h.offer != offer || h.horse.model != model || !h.available || !ShopHorseExists(h.horse)) continue;
+			const Ped ped = h.horse.ped;
+			if (!ENTITY::IS_ENTITY_VISIBLE(ped) || PED::IS_PED_DEAD_OR_DYING(ped, TRUE) || Taken(ped) || PED::_0x9682F850056C9ADE(ped) ||
+				!PED::_0xA0BC8FAED8CFEB3C(ped) || !Inside(ENTITY::GET_ENTITY_COORDS(ped, TRUE, TRUE))) return 0;
+			return ped;
+		}
+		return 0;
+	}
+
+	static void Sold(int offer, Ped ped)
+	{
+		for (auto &h : pasture)
+		{
+			if (h.offer != offer || h.horse.ped != ped) continue;
+			LockStock(h, false);
+			h.horse.ped = 0;
+			return OutOfStock(h);
+		}
+	}
+
+	static void PickHorse(PastureHorse &h)
+	{
+		auto &v = h.variants;
+		if (h.drawn == v.size()) h.drawn = 0;
+		size_t pick = h.drawn + size_t(rand()) % (v.size() - h.drawn);
+		if (!h.drawn && v.size() > 1 && h.horse.model == Joaat(v[pick].model.c_str()))
+			pick = (pick + 1 + size_t(rand()) % (v.size() - 1)) % v.size();
+		swap(v[h.drawn], v[pick]);
+		const auto &choice = v[h.drawn++];
+		g_stables[stableIndex].horses[h.offer] = choice;
+		h.horse.model = Joaat(choice.model.c_str());
+		h.gender = choice.gender;
+		h.rotate = false;
+	}
+
+	static void PickSpecialOffers()
+	{
+		for (auto &group : specialOffers)
+		{
+			auto &choices = group.second;
+			if (choices.size() > 1) swap(choices.front(), choices[size_t(rand()) % choices.size()]);
+		}
+	}
+
+	static void Configure()
+	{
+		vector<PastureHorse> next;
+		if (stableIndex >= 0)
+		{
+			auto &menu = g_stables[stableIndex].horses;
+			vector<HorseEntry> offers;
+			offers.swap(menu);
+			for (const auto &offer : offers)
+			{
+				if (offer.braithwaite)
+				{
+					if (offer.fenceBreed) specialOffers[offer.fenceBreed].push_back(menu.size());
+					menu.push_back(offer);
+					continue;
+				}
+				const DWORD model = Joaat(offer.model.c_str());
+				if (!STREAMING::IS_MODEL_IN_CDIMAGE(model) || !STREAMING::IS_MODEL_VALID(model) ||
+					!invoke<BOOL>(0x772A1969F649E902ull, model)) continue;
+				if (offer.fenceBreed)
+				{
+					auto group = find_if(next.begin(), next.end(), [&](const PastureHorse &h) {
+						return h.variants.front().fenceBreed == offer.fenceBreed;
+					});
+					if (group != next.end())
+					{
+						group->variants.push_back(offer);
+						continue;
+					}
+				}
+				next.emplace_back();
+				auto &h = next.back();
+				h.offer = int(menu.size());
+				h.point = int(next.size() - 1) * 13 % pointCount;
+				h.variants.push_back(offer);
+				menu.emplace_back();
+			}
+			for (auto &h : next)
+			{
+				const auto key = h.variants.front().fenceBreed;
+				auto old = find_if(pasture.begin(), pasture.end(), [&](const PastureHorse &p) {
+					if (p.variants.front().fenceBreed != key) return false;
+					return key || (p.horse.model == Joaat(h.variants.front().model.c_str()) && p.gender == h.variants.front().gender);
+				});
+				if (old != pasture.end())
+				{
+					auto same = find_if(h.variants.begin(), h.variants.end(), [&](const HorseEntry &e) {
+						return Joaat(e.model.c_str()) == old->horse.model && e.gender == old->gender;
+					});
+					if (same != h.variants.end())
+					{
+						swap(*same, h.variants.front());
+						swap(old->variants, h.variants);
+						old->offer = h.offer;
+						h = std::move(*old);
+						pasture.erase(old);
+						h.drawn = 1;
+						menu[h.offer] = h.variants.front();
+						continue;
+					}
+				}
+				PickHorse(h);
+			}
+		}
+		if (visiting) PickSpecialOffers();
+		for (auto &h : pasture) Release(h);
+		pasture.swap(next);
+		cursor = 0;
+	}
+
+	static void SpawnInPasture(PastureHorse &h, const Vector3 &player)
+	{
+		if (h.restock && int64_t(TIME::_0x78FD8BE812E436B2()) < h.restock) return;
+		if (h.rotate)
+		{
+			if (g_activeStableIndex == stableIndex) return;
+			PickHorse(h);
+		}
+		const DWORD model = h.horse.model;
+		if (h.previous)
+		{
+			const Ped prev = h.previous;
+			h.previous = 0;
+			if (ShopHorseExists({prev, model}))
+			{
+				if (PED::IS_PED_DEAD_OR_DYING(prev, TRUE) || Taken(prev) ||
+					!Inside(ENTITY::GET_ENTITY_COORDS(prev, TRUE, TRUE)) ||
+					ENTITY::IS_ENTITY_A_MISSION_ENTITY(prev)) return OutOfStock(h);
+				ENTITY::SET_ENTITY_AS_MISSION_ENTITY(prev, TRUE, FALSE);
+				h.horse.ped = prev;
+				LockStock(h, true);
+				return;
+			}
+		}
+		if (!h.requested)
+		{
+			STREAMING::REQUEST_MODEL(model, FALSE);
+			h.requested = true;
+		}
+		if (!STREAMING::HAS_MODEL_LOADED(model)) return;
+		float x, y, z = 0;
+		for (int tries = 0; ; ++tries)
+		{
+			x = pasturePoints[h.point].x;
+			y = pasturePoints[h.point].y;
+			if (GAMEPLAY::GET_GROUND_Z_FOR_3D_COORD(x, y, 56.0f, &z, FALSE) && z >= 46 && z <= 53 &&
+				!PED::IS_ANY_PED_NEAR_POINT(x, y, z, 3.8f)) break;
+			h.point = (h.point + 7) % pointCount;
+			if (tries == 4) return;
+		}
+		const float dx = x - player.x, dy = y - player.y;
+		if (h.restock && (dx * dx + dy * dy < 100.0f || CAM::IS_SPHERE_VISIBLE(x, y, z + 1.0f, 2.5f))) return;
+		const Ped ped = PED::CREATE_PED(model, x, y, z, float(rand() % 360), FALSE, TRUE, FALSE, FALSE);
+		STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED(model);
+		h.requested = false;
+		if (!ped || !ENTITY::DOES_ENTITY_EXIST(ped)) return;
+		h.horse.ped = ped;
+		h.restock = 0;
+		PED::SET_PED_VISIBLE(ped, TRUE);
+		ENTITY::_0x9587913B9E772D29(ped, TRUE);
+		if (h.sex < 0) h.sex = h.gender >= 0 ? h.gender : rand() % 2;
+		invoke<Void>(0x5653AB26C82938CFull, ped, 0xA28B, h.sex == 1 ? 0.0f : 1.0f);
+		PED::_0xCC8CA3E88256E58F(ped, FALSE, TRUE, TRUE, FALSE, FALSE);
+		PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(ped, FALSE);
+		ANIMALTUNING::_0xAEB97D84CDF3C00B(ped, FALSE);
+		LockStock(h, true);
+	}
+
+	static void Tend(PastureHorse &h, const Vector3 &player, ULONGLONG now)
+	{
+		const Ped ped = h.horse.ped;
+		if (!ped) return SpawnInPasture(h, player);
+		if (!ShopHorseExists(h.horse) || PED::IS_PED_DEAD_OR_DYING(ped, TRUE))
+			return OutOfStock(h);
+		if (!PED::GET_PED_CONFIG_FLAG(ped, cannotBeMounted, TRUE) || !PED::GET_PED_CONFIG_FLAG(ped, blockFocus, TRUE) ||
+			!PED::GET_PED_CONFIG_FLAG(ped, blockHorsePrompts, TRUE) || !TRANSPORT::_0xF382C92CCC1CCDBC(ped, blockPlayerEntry, TRUE))
+			SetStockInteractions(ped, true);
+		const Vector3 pos = ENTITY::GET_ENTITY_COORDS(ped, TRUE, TRUE);
+		const bool lassoed = PED::_0x9682F850056C9ADE(ped);
+		if (!Inside(pos))
+		{
+			if (Taken(ped)) return OutOfStock(h);
+			StartRestock(h);
+			const float dx = pos.x - 714.0f, dy = pos.y + 854.0f;
+			if (dx * dx + dy * dy > 38.0f * 38.0f || lassoed || int64_t(TIME::_0x78FD8BE812E436B2()) >= h.restock)
+				return OutOfStock(h);
+			return;
+		}
+		h.restock = 0;
+		h.available = !lassoed && !Taken(ped) && PED::_0xA0BC8FAED8CFEB3C(ped) && ENTITY::IS_ENTITY_VISIBLE(ped);
+		if (!h.available || now < h.nextActivity || PED::IS_PED_FLEEING(ped) ||
+			PED::IS_PED_USING_ANY_SCENARIO(ped) || PED::IS_PED_INJURED(ped) ||
+			PED::IS_PED_RAGDOLL(ped) || ENTITY::GET_ENTITY_SPEED(ped) > 0.4f) return;
+		const float x = pos.x - player.x, y = pos.y - player.y;
+		if (x * x + y * y < 16.0f) return;
+		const int action = rand() % 10;
+		h.nextActivity = now + 20000 + rand() % 25000;
+		const int hour = TIME::GET_CLOCK_HOURS();
+		const bool night = hour >= 20 || hour < 6;
+		const Hash activity = action < (night ? 5 : 1) ? joaat_hash("WORLD_ANIMAL_HORSE_SLEEPING_DOMESTIC") :
+			action < (night ? 8 : 3) ? joaat_hash("WORLD_ANIMAL_HORSE_RESTING_DOMESTIC") :
+			joaat_hash("WORLD_ANIMAL_HORSE_GRAZING_DOMESTIC");
+		AI::_0x524B54361229154F(ped, activity, 50000 + rand() % 70000, TRUE, 0, -1.0f, FALSE);
+	}
+
+	static void Visit(bool story, ULONGLONG now)
+	{
+		static uint32_t storyThread = 0;
+		static bool loading = false;
+		if (!story) loading = true;
+		const Ped player = story && stableIndex >= 0 ? PLAYER::PLAYER_PED_ID() : 0;
+		bool inRange = player && ENTITY::DOES_ENTITY_EXIST(player) && !GAMEPLAY::GET_MISSION_FLAG();
+		Vector3 pos = {};
+		if (inRange)
+		{
+			pos = ENTITY::GET_ENTITY_COORDS(player, TRUE, TRUE);
+			const float x = pos.x - 711.0f, y = pos.y + 843.5f;
+			const float limit = visiting ? 160.0f : 105.0f;
+			inRange = x * x + y * y < limit * limit;
+		}
+		if (!inRange)
+		{
+			if (visiting)
+			{
+				for (auto &h : pasture)
+				{
+					if (ShopHorseExists(h.horse))
+					{
+						const Ped ped = h.horse.ped;
+						if (story && (Taken(ped) || PED::IS_PED_DEAD_OR_DYING(ped, TRUE) ||
+							!Inside(ENTITY::GET_ENTITY_COORDS(ped, TRUE, TRUE))))
+						{
+							OutOfStock(h);
+							continue;
+						}
+						h.previous = ped;
+					}
+					Release(h);
+				}
+				visiting = false;
+				vendor = 0;
+			}
+			return;
+		}
+		if (!visiting || !storyThread)
+		{
+			uint32_t current = 0;
+			constexpr int mainStoryScript = 23 + 1;
+			const bool valid = RdG(mainStoryScript, current) && current && current != 0xFFFFFFFFu &&
+				SCRIPT::IS_THREAD_ACTIVE(static_cast<int>(current), FALSE);
+			if (valid && storyThread ? current != storyThread : loading)
+			{
+				for (auto &h : pasture)
+				{
+					h.previous = 0;
+					h.restock = 0;
+					h.sex = -1;
+					h.rotate = true;
+				}
+			}
+			if (valid) storyThread = current;
+			loading = false;
+		}
+		if (!visiting)
+		{
+			PickSpecialOffers();
+			visiting = true;
+			nextVendor = 0;
+		}
+		if (now >= nextVendor)
+		{
+			nextVendor = now + 750;
+			vendor = TradeUnlocked() ? FindClay() : 0;
+		}
+		for (size_t i = 0; i < 2 && i < pasture.size(); ++i)
+		{
+			Tend(pasture[cursor], pos, now);
+			cursor = (cursor + 1) % pasture.size();
+		}
+	}
+
+	static string HorseName(uint64_t token)
+	{
+		if (token && token == nameToken) return savedName;
+		Ped horse = 0;
+		auto *slot = getStaticPtr("clemenscove", 178 + 24);
+		if (slot && Satchel_Read(reinterpret_cast<uintptr_t>(slot), horse) && horse)
+			for (int i = 0; i < kSlots; ++i)
+				if (SlotPed(i) == horse) return ReadName(i);
+		return {};
+	}
+
+	static void FormatSale(scrNativeCallContext *ctx)
+	{
+		if (!enabled || !installed || !ctx->m_Args || !ctx->m_ReturnValue ||
+			(ctx->m_ArgCount != 3 && ctx->m_ArgCount != 4)) return format(ctx);
+		const uint32_t flags = ctx->GetArg<uint32_t>(0);
+		if (flags != 10 && flags != 2) return format(ctx);
+		char label[sizeof(sellNamed)];
+		if (!Satchel_Read(ctx->m_Args[1], label)) return format(ctx);
+		if (flags == 10 && ctx->m_ArgCount == 3 && !memcmp(label, literal, sizeof(literal)))
+		{
+			char text[64];
+			if (!Satchel_Read(ctx->m_Args[2], text) || !text[0] || !memchr(text, 0, sizeof(text))) return format(ctx);
+			for (int i = 0; i < kSlots; ++i)
+			{
+				if (ReadName(i) != text) continue;
+				savedName = text;
+				format(ctx);
+				nameToken = *static_cast<uint64_t *>(ctx->m_ReturnValue);
+				return;
+			}
+			return format(ctx);
+		}
+		if (memcmp(label, sellNamed, sizeof(label)) || ctx->m_ArgCount != (flags == 10 ? 4u : 3u))
+			return format(ctx);
+
+		const auto name = HorseName(flags == 10 ? ctx->m_Args[2] : 0);
+		const uint64_t price = ctx->m_Args[ctx->m_ArgCount - 1];
+		uint64_t fresh = 0;
+		if (!name.empty())
+		{
+			uint64_t args[] = { 10, uintptr_t(literal), uintptr_t(name.c_str()) };
+			scrNativeCallContext input = {};
+			input.m_Args = args;
+			input.m_ArgCount = _countof(args);
+			input.m_ReturnValue = &fresh;
+			format(&input);
+		}
+		uint64_t named[] = { 10, ctx->m_Args[1], fresh, price };
+		uint64_t generic[] = { 2, uintptr_t("SHOP_HORSE_FENCE_SELL"), price };
+		scrNativeCallContext sale = {};
+		sale.m_Args = fresh ? named : generic;
+		sale.m_ArgCount = fresh ? _countof(named) : _countof(generic);
+		sale.m_ReturnValue = ctx->m_ReturnValue;
+		format(&sale);
+	}
+
+	static void Update(bool active)
+	{
+		if (!active && !installed) return;
+		static const auto program = StoryHorseRename::ResolveGetProgram();
+		scrNativeHandler *table = nullptr;
+		uint32_t count = 0;
+		const bool live = ShopScript::GetLiveTable(program, script, table, count);
+		if (!active || !live || table != installed)
+		{
+			nameToken = 0;
+			savedName.clear();
+		}
+		scrNativeHandler current = nullptr;
+		if (live && table == installed && index < count &&
+			Satchel_Read(uintptr_t(table + index), current) && current == FormatSale)
+		{
+			if (!active && ShopScript::ExchangeSlot(table + index, FormatSale, format)) installed = nullptr;
+			return;
+		}
+		installed = nullptr;
+		if (!active || !live) return;
+		static const auto lookup = ResolveNativeHandlerLookup();
+		if (!lookup) return;
+		if (!format) format = lookup(0xFA925AC00EB830B9ull);
+		if (!format) return;
+		vector<scrNativeHandler> entries(count);
+		if (!Satchel_Read(uintptr_t(table), entries.data(), count * sizeof(*table))) return;
+		for (index = 0; index < count; ++index)
+		{
+			if (entries[index] != format && entries[index] != FormatSale) continue;
+			if (entries[index] == FormatSale || ShopScript::ExchangeSlot(table + index, format, FormatSale))
+				installed = table;
+			return;
+		}
+	}
+
+	static void Tick()
+	{
+		if (!enabled && !visiting) return Update(false);
+		if (visiting && enabled && !pasture.empty())
+		{
+			Entity target = 0;
+			if (invoke<BOOL>(0x3EE1F7A8C32F24E1ull, PLAYER::PLAYER_ID(), &target, TRUE, FALSE) && target)
+			{
+				for (const auto &h : pasture)
+					if (h.horse.ped == target && ShopHorseExists(h.horse))
+					{
+						CONTROLS::DISABLE_CONTROL_ACTION(0, joaat_hash("INPUT_ENTER"), TRUE);
+						CONTROLS::DISABLE_CONTROL_ACTION(0, joaat_hash("INPUT_INTERACT_ANIMAL"), TRUE);
+						CONTROLS::DISABLE_CONTROL_ACTION(0, joaat_hash("INPUT_SADDLE_TRANSFER"), TRUE);
+						break;
+					}
+			}
+		}
+		static ULONGLONG next = 0;
+		const auto now = GetTickCount64();
+		if (now < next) return;
+		next = now + 100;
+		const bool story = !DLC2::GET_IS_LOADING_SCREEN_ACTIVE() && !NETWORK::NETWORK_IS_SESSION_ACTIVE() &&
+			!NETWORK::NETWORK_IS_GAME_IN_PROGRESS();
+		Update(enabled && story);
+		Visit(story, now);
+	}
 }
 
 namespace SaddleStats
@@ -11506,6 +12399,464 @@ namespace BlackwaterShops
 	}
 }
 
+namespace MangyBackup
+{
+	constexpr int saddleSlot = 40 + 1095 + 3054;
+	static const Donor choices[] = {
+		kDonors[DONOR_1], kDonors[DONOR_2], kDonors[DONOR_3],
+		{ joaat_hash("BREED_AMERICANSTANDARDBRED_BLACK"), joaat_hash("A_C_HORSE_AMERICANSTANDARDBRED_BLACK"), 0 },
+		{ joaat_hash("BREED_MUSTANG_WILDBAY"), joaat_hash("A_C_HORSE_MUSTANG_WILDBAY"), 0 }
+	};
+
+	static unsigned Available(const SlotInfo (&slots)[kSlots], uint32_t saddle, unsigned online)
+	{
+		unsigned stored = 0, occupied = 0;
+		for (int i = 1; i <= 4; ++i)
+		{
+			const auto &s = slots[i];
+			if (!s.state) continue;
+			const int d = DonorOfPair(s.breed, s.model);
+			if (d < DONOR_1 || d > DONOR_3) continue;
+			occupied |= 1u << d;
+			if (i >= 2 && uint32_t(i) != saddle && !(online & (1u << d))) stored |= 1u << d;
+		}
+		if (stored == 7) return (1u << 3) | (1u << 4);
+		const unsigned free = 7u & ~(occupied | online);
+		return free ? free : (7u & ~stored);
+	}
+
+	static int Pick(unsigned mask, uint32_t roll)
+	{
+		int available[_countof(choices)], count = 0;
+		for (int d = 0; d < int(_countof(choices)); ++d)
+			if (mask & (1u << d)) available[count++] = d;
+		return count ? available[roll % count] : -1;
+	}
+
+	struct Source { uint32_t script, size, offset[2]; };
+	static constexpr Source sources[] = {
+		{ joaat_hash("short_update"), 721410, {601382, 601452} }, { joaat_hash("generic_mission"), 340167, {271726, 271796} },
+		{ joaat_hash("respawn_dump_body"), 84053, {73352, 73422} },
+		{ joaat_hash("abigail2_1"), 398630, {315976, 316046} }, { joaat_hash("act_bankrobbery01"), 358053, {304107, 304177} },
+		{ joaat_hash("act_cajav_homerob1"), 247289, {220337, 220407} }, { joaat_hash("act_calen_fff1"), 239020, {207112, 207182} },
+		{ joaat_hash("act_caunc_rustling"), 391695, {353138, 353208} }, { joaat_hash("act_caunc_rustling_invite"), 152371, {118214, 118284} },
+		{ joaat_hash("act_fishing01"), 298039, {270501, 270571} }, { joaat_hash("act_fishing03"), 270023, {243831, 243901} },
+		{ joaat_hash("act_fishing06"), 290122, {238460, 238530} }, { joaat_hash("act_gen_fff"), 239020, {207112, 207182} },
+		{ joaat_hash("act_gen_fishing"), 225456, {197978, 198048} }, { joaat_hash("act_gen_poker"), 241496, {209586, 209656} },
+		{ joaat_hash("act_hunting_2"), 290814, {269450, 269520} }, { joaat_hash("ambush_bnd_ridge_ambush"), 109405, {103154, 103224} },
+		{ joaat_hash("ambush_bnd_sniper_attack"), 98556, {93479, 93549} }, { joaat_hash("ambush_exc_hide_cover"), 94993, {90785, 90855} },
+		{ joaat_hash("ambush_exc_lookout_attack"), 95646, {91399, 91469} }, { joaat_hash("ambush_exc_road_robbery"), 155156, {139263, 139333} },
+		{ joaat_hash("ambush_exc_wagon_bomb"), 103367, {100114, 100184} }, { joaat_hash("ambush_inb_bridge_ambush"), 100245, {95388, 95458} },
+		{ joaat_hash("ambush_inb_forest"), 147597, {141430, 141500} }, { joaat_hash("ambush_inb_forest_attack"), 107123, {102880, 102950} },
+		{ joaat_hash("ambush_inb_road_attack"), 95765, {91522, 91592} }, { joaat_hash("ambush_odr_bridge_ambush"), 138970, {117725, 117795} },
+		{ joaat_hash("ambush_odr_bridge_trap"), 141349, {129733, 129803} }, { joaat_hash("ambush_odr_lookout_attack"), 96196, {91965, 92035} },
+		{ joaat_hash("ambush_odr_ride_out"), 107547, {103316, 103386} }, { joaat_hash("ambush_odr_road_robbery"), 137582, {116335, 116405} },
+		{ joaat_hash("ambush_sav_forest_attack"), 109349, {103098, 103168} }, { joaat_hash("ambush_sav_lookout_attack"), 92289, {88042, 88112} },
+		{ joaat_hash("ambush_sav_river_ambush"), 103290, {97038, 97108} }, { joaat_hash("ambush_sav_tree_line"), 99717, {95470, 95540} },
+		{ joaat_hash("bankrob01_invite"), 161308, {117484, 117554} }, { joaat_hash("beat_drunk_dueler"), 305943, {285260, 285330} },
+		{ joaat_hash("beat_duel_boaster"), 168124, {163332, 163402} }, { joaat_hash("beat_duel_winner"), 166246, {161531, 161601} },
+		{ joaat_hash("beat_escort"), 201926, {124817, 124887} }, { joaat_hash("beat_herbalist_camp"), 245600, {228714, 228784} },
+		{ joaat_hash("beat_sharp_shooter"), 204863, {200555, 200625} }, { joaat_hash("beechers2_2"), 418233, {341508, 341578} },
+		{ joaat_hash("beechers2_2_outro"), 25817, {20825, 20932} }, { joaat_hash("bounty1"), 395057, {318511, 318581} },
+		{ joaat_hash("braithwaites1"), 526779, {434761, 434831} }, { joaat_hash("braithwaites2"), 478132, {393536, 393606} },
+		{ joaat_hash("braithwaites3"), 435152, {360214, 360284} }, { joaat_hash("braithwaites3_intro"), 160139, {130257, 130327} },
+		{ joaat_hash("camp_beaverhollow"), 288270, {273663, 273733} }, { joaat_hash("camp_beechershope"), 412872, {344460, 344530} },
+		{ joaat_hash("camp_clemenspoint"), 332238, {315056, 315126} }, { joaat_hash("camp_colter"), 282752, {252731, 252801} },
+		{ joaat_hash("camp_guarma"), 337777, {302492, 302562} }, { joaat_hash("camp_horseshoeoverlook"), 327601, {310403, 310473} },
+		{ joaat_hash("camp_lakay"), 282158, {252134, 252204} }, { joaat_hash("camp_pronghornranch"), 299321, {268292, 268362} },
+		{ joaat_hash("camp_shadybelle"), 326627, {309444, 309514} }, { joaat_hash("coachrobberies"), 320623, {272382, 272452} },
+		{ joaat_hash("coachrobberies_gang1"), 287194, {250742, 250812} }, { joaat_hash("coachrobberies_gang1_invite"), 148677, {120427, 120497} },
+		{ joaat_hash("coachrobberies_gang2"), 280631, {247552, 247622} }, { joaat_hash("coachrobberies_gang2_invite"), 148987, {115345, 115415} },
+		{ joaat_hash("coachrobberies_gang3"), 260620, {231201, 231271} }, { joaat_hash("coachrobberies_gang3_invite"), 151647, {117832, 117902} },
+		{ joaat_hash("coachrobberies_gang4"), 285831, {248797, 248867} }, { joaat_hash("cornwall1"), 513179, {423653, 423723} },
+		{ joaat_hash("cornwall1_intro"), 142097, {128593, 128663} }, { joaat_hash("discoverable_generic_location"), 112836, {107925, 107995} },
+		{ joaat_hash("event_area_appleseed_stg1"), 260304, {249723, 249793} }, { joaat_hash("event_area_appleseed_stg2"), 208884, {204059, 204129} },
+		{ joaat_hash("event_area_appleseed_stg3"), 344336, {304329, 304399} }, { joaat_hash("event_area_castorspond"), 255839, {224213, 224283} },
+		{ joaat_hash("event_area_centralunion_stg1"), 415291, {359650, 359720} }, { joaat_hash("event_area_centralunion_stg2"), 425088, {372471, 372541} },
+		{ joaat_hash("event_area_centralunion_stg3"), 334227, {291096, 291166} }, { joaat_hash("feud1"), 540354, {456225, 456295} },
+		{ joaat_hash("finale1"), 611299, {513768, 513838} }, { joaat_hash("finale1_intro"), 122701, {95492, 95562} },
+		{ joaat_hash("finale2"), 481688, {403878, 403948} }, { joaat_hash("finale2_intro"), 161664, {132103, 132173} },
+		{ joaat_hash("finale3"), 380349, {300563, 300633} }, { joaat_hash("fishing01_invite"), 152941, {132155, 132225} },
+		{ joaat_hash("fishing02_invite"), 151444, {110410, 110480} }, { joaat_hash("fussar1"), 481854, {401925, 401995} },
+		{ joaat_hash("fussar2"), 438819, {346564, 346634} }, { joaat_hash("gang1"), 458317, {370003, 370073} },
+		{ joaat_hash("gang1_outro"), 77611, {37252, 37359} }, { joaat_hash("gang2"), 498455, {384747, 384817} },
+		{ joaat_hash("gang3"), 511272, {405194, 405264} }, { joaat_hash("generic_companion_activity"), 225780, {198304, 198374} },
+		{ joaat_hash("grays1"), 526426, {433347, 433417} }, { joaat_hash("grays2"), 473242, {378843, 378913} },
+		{ joaat_hash("grays2_outro"), 31089, {23985, 24092} }, { joaat_hash("grays3"), 446240, {366537, 366607} },
+		{ joaat_hash("guama1"), 344933, {275909, 275979} }, { joaat_hash("guama2"), 416375, {339384, 339454} },
+		{ joaat_hash("guama3"), 502508, {420796, 420866} }, { joaat_hash("homeinvasion"), 735113, {448670, 448740} },
+		{ joaat_hash("homerobjavier_invite"), 151366, {139816, 139886} }, { joaat_hash("hunting02_invite"), 149917, {115869, 115939} },
+		{ joaat_hash("hunting1"), 496062, {403259, 403329} }, { joaat_hash("hunting1_intro"), 143180, {97424, 97494} },
+		{ joaat_hash("industry1"), 567735, {469540, 469610} }, { joaat_hash("industry3"), 554009, {424971, 425041} },
+		{ joaat_hash("laramie1"), 375584, {296716, 296786} }, { joaat_hash("law_arrest"), 157268, {115728, 115798} },
+		{ joaat_hash("loanshark_horsechase1"), 307313, {252061, 252131} }, { joaat_hash("loanshark_hunter"), 344221, {279222, 279292} },
+		{ joaat_hash("loanshark_soldier"), 322578, {250400, 250470} }, { joaat_hash("marston1"), 469533, {378155, 378225} },
+		{ joaat_hash("marston2"), 447653, {366800, 366870} }, { joaat_hash("marston4"), 464896, {376785, 376859} },
+		{ joaat_hash("marston5_1"), 400835, {324510, 324580} }, { joaat_hash("marston5_2"), 405037, {317084, 317154} },
+		{ joaat_hash("marston5_3"), 420003, {342154, 342224} }, { joaat_hash("marston6"), 463719, {353602, 353672} },
+		{ joaat_hash("marston6_intro"), 154857, {138058, 138128} }, { joaat_hash("marston7"), 444064, {355820, 355890} },
+		{ joaat_hash("marston8"), 452826, {358945, 359015} }, { joaat_hash("marston8_intro"), 159757, {146805, 146875} },
+		{ joaat_hash("mary1"), 437132, {326708, 326778} }, { joaat_hash("mary3"), 438812, {365097, 365167} },
+		{ joaat_hash("mary3_intro"), 121642, {109938, 110008} }, { joaat_hash("mob1"), 527974, {430128, 430198} },
+		{ joaat_hash("mob2"), 509605, {401319, 401389} }, { joaat_hash("mob3"), 469353, {394800, 394870} },
+		{ joaat_hash("mob4"), 452443, {358560, 358630} }, { joaat_hash("mob5"), 481624, {396506, 396576} },
+		{ joaat_hash("mudtown1"), 449670, {365945, 366015} }, { joaat_hash("mudtown1_intro"), 126474, {113777, 113847} },
+		{ joaat_hash("mudtown1_outro"), 174843, {160566, 160636} }, { joaat_hash("mudtown2"), 415459, {342609, 342679} },
+		{ joaat_hash("mudtown3"), 502162, {389279, 389349} }, { joaat_hash("mudtown3b"), 445141, {356468, 356538} },
+		{ joaat_hash("mudtown4"), 668090, {513954, 514024} }, { joaat_hash("mudtown4_intro"), 173384, {143001, 143071} },
+		{ joaat_hash("mudtown5"), 615770, {446818, 446888} }, { joaat_hash("mudtown5_intro"), 148285, {119314, 119384} },
+		{ joaat_hash("native1"), 501562, {385958, 386028} }, { joaat_hash("native2"), 452103, {376759, 376832} },
+		{ joaat_hash("native2_intro"), 143254, {129425, 129495} }, { joaat_hash("native3"), 605727, {524149, 524219} },
+		{ joaat_hash("native3_intro"), 155498, {129587, 129657} }, { joaat_hash("native_son1"), 473142, {379409, 379479} },
+		{ joaat_hash("native_son2"), 465824, {377599, 377669} }, { joaat_hash("native_son3"), 558576, {442341, 442412} },
+		{ joaat_hash("odriscolls1"), 545179, {459109, 459179} }, { joaat_hash("odriscolls1_intro"), 163151, {146489, 146559} },
+		{ joaat_hash("odriscolls3"), 506709, {407580, 407650} }, { joaat_hash("odriscolls3_outro"), 100389, {53996, 54103} },
+		{ joaat_hash("odriscolls4"), 484472, {402549, 402619} }, { joaat_hash("odriscolls5"), 470869, {387551, 387621} },
+		{ joaat_hash("player_camp"), 276557, {119334, 119404} }, { joaat_hash("rcm_abigail11"), 433670, {414113, 414183} },
+		{ joaat_hash("rcm_abigail22"), 351901, {319711, 319781} }, { joaat_hash("rcm_beau_and_penelope11"), 387052, {370630, 370700} },
+		{ joaat_hash("rcm_beau_and_penelope12"), 425389, {380159, 380229} }, { joaat_hash("rcm_beau_and_penelope21"), 434925, {420831, 420901} },
+		{ joaat_hash("rcm_beechers11"), 349575, {335817, 335887} }, { joaat_hash("rcm_beechers12"), 406846, {385781, 385851} },
+		{ joaat_hash("rcm_beechers21"), 353485, {335911, 335981} }, { joaat_hash("rcm_bh_bandito_mine"), 411708, {360532, 360602} },
+		{ joaat_hash("rcm_bh_bandito_shack"), 411840, {361299, 361369} }, { joaat_hash("rcm_bh_blackwater_hunt"), 407308, {389920, 389990} },
+		{ joaat_hash("rcm_bh_camp_return"), 406305, {388753, 388823} }, { joaat_hash("rcm_bh_sd_saloon"), 397008, {383302, 383372} },
+		{ joaat_hash("rcm_bh_shack_escape"), 389540, {369750, 369820} }, { joaat_hash("rcm_bh_skinner_brother"), 395317, {344337, 344407} },
+		{ joaat_hash("rcm_bounty_duel1"), 410657, {360983, 361053} }, { joaat_hash("rcm_bounty_exconfed1"), 404836, {383261, 383331} },
+		{ joaat_hash("rcm_bounty_rancher1"), 414358, {358860, 358930} }, { joaat_hash("rcm_callaway3"), 409212, {395544, 395614} },
+		{ joaat_hash("rcm_coach_robbery1"), 427529, {417511, 417581} }, { joaat_hash("rcm_collect_rare_fish2"), 364102, {350482, 350552} },
+		{ joaat_hash("rcm_creole1"), 381746, {347822, 347892} }, { joaat_hash("rcm_down3"), 388771, {334986, 335056} },
+		{ joaat_hash("rcm_dusters21"), 499065, {485512, 485582} }, { joaat_hash("rcm_dusters61"), 382843, {369425, 369495} },
+		{ joaat_hash("rcm_dusters62"), 414520, {400970, 401040} }, { joaat_hash("rcm_dutch11"), 457152, {444029, 444099} },
+		{ joaat_hash("rcm_dutch21"), 471291, {457783, 457853} }, { joaat_hash("rcm_dutch31"), 515265, {500593, 500663} },
+		{ joaat_hash("rcm_edith_down22"), 363711, {340104, 340174} }, { joaat_hash("rcm_evelyn_miller2"), 364995, {345511, 345581} },
+		{ joaat_hash("rcm_evelyn_miller4"), 357029, {305491, 305561} }, { joaat_hash("rcm_evelyn_miller5"), 347447, {322387, 322457} },
+		{ joaat_hash("rcm_exconfed11"), 496950, {482491, 482561} }, { joaat_hash("rcm_gunslinger1_2"), 398783, {379883, 379953} },
+		{ joaat_hash("rcm_gunslinger2_1"), 396615, {379213, 379283} }, { joaat_hash("rcm_gunslinger3_1"), 394790, {381134, 381204} },
+		{ joaat_hash("rcm_gunslinger5_1"), 360375, {340061, 340131} }, { joaat_hash("rcm_herbalist_camp"), 425378, {402575, 402645} },
+		{ joaat_hash("rcm_here_kitty_kitty2"), 348983, {329883, 329953} }, { joaat_hash("rcm_homerob00"), 437302, {415208, 415278} },
+		{ joaat_hash("rcm_homerob01"), 393205, {373053, 373123} }, { joaat_hash("rcm_jack2"), 397944, {384448, 384518} },
+		{ joaat_hash("rcm_mason3"), 419595, {379915, 379985} }, { joaat_hash("rcm_monroe11"), 423077, {407544, 407614} },
+		{ joaat_hash("rcm_mr_mayor2"), 361595, {342681, 342751} }, { joaat_hash("rcm_mr_mayor3"), 382535, {364038, 364108} },
+		{ joaat_hash("rcm_native2"), 418644, {397804, 397874} }, { joaat_hash("rcm_oh_brother3"), 348796, {332845, 332915} },
+		{ joaat_hash("rcm_pearson1"), 463845, {448946, 449016} }, { joaat_hash("rcm_poisoned_well1"), 348906, {335437, 335507} },
+		{ joaat_hash("rcm_poisoned_well5"), 357846, {346712, 346782} }, { joaat_hash("rcm_ride_the_lightning3"), 336618, {289049, 289119} },
+		{ joaat_hash("rcm_serial_killer1"), 347486, {333865, 333935} }, { joaat_hash("rcm_war_veteran3"), 384289, {370723, 370793} },
+		{ joaat_hash("rcm_war_veteran4"), 372149, {326867, 326937} }, { joaat_hash("reverend1"), 470196, {360345, 360415} },
+		{ joaat_hash("sadie2"), 439993, {353927, 353997} }, { joaat_hash("sadie2_intro"), 180458, {145859, 145929} },
+		{ joaat_hash("sadie3"), 480847, {389400, 389470} }, { joaat_hash("sadie4"), 408259, {324375, 324445} },
+		{ joaat_hash("sadie5"), 453576, {357366, 357436} }, { joaat_hash("saint_denis1"), 629707, {462980, 463050} },
+		{ joaat_hash("saint_denis1_intro"), 150330, {135526, 135596} }, { joaat_hash("saloon1"), 422081, {347757, 347827} },
+		{ joaat_hash("saloon1_intro"), 143240, {118049, 118119} }, { joaat_hash("sean1"), 471517, {388737, 388807} },
+		{ joaat_hash("sean1_intro"), 162787, {146230, 146300} }, { joaat_hash("shop_horse_shop_sp"), 545839, {505824, 505894} },
+		{ joaat_hash("smuggler2"), 464564, {394616, 394686} }, { joaat_hash("spd_swampweirdo1"), 100624, {84628, 84698} },
+		{ joaat_hash("susan1"), 412320, {336381, 336451} }, { joaat_hash("train_robbery1"), 475320, {402317, 402387} },
+		{ joaat_hash("train_robbery2"), 435628, {354982, 355052} }, { joaat_hash("train_robbery2_intro"), 159341, {145514, 145584} },
+		{ joaat_hash("train_robbery3"), 400623, {328396, 328466} }, { joaat_hash("train_robbery4"), 563196, {477098, 477168} },
+		{ joaat_hash("train_robbery4_intro"), 145673, {118294, 118364} }, { joaat_hash("trelawny1"), 464917, {381685, 381755} },
+		{ joaat_hash("utopia1"), 503949, {407563, 407633} }, { joaat_hash("utopia2"), 474880, {390206, 390276} },
+		{ joaat_hash("utopia2_intro"), 163050, {140336, 140406} }, { joaat_hash("winter1"), 539598, {415643, 415713} },
+		{ joaat_hash("winter2"), 457981, {381123, 381193} }, { joaat_hash("winter4"), 584102, {487101, 487171} },
+		{ joaat_hash("winter4_intro"), 125119, {85040, 85110} },
+	};
+	using Pair = array<BYTE, 21>;
+
+	static Pair Values(int choice)
+	{
+		const auto &horse = choice < 0 ? kDonors[DONOR_4] : choices[choice];
+		Pair result = { 0x37,0,0,0,0,0x50,0,1,0x22,0,2,0,0,0x37,0,0,0,0,0x50,0,1 };
+		memcpy(result.data() + 1, &horse.breed, sizeof(horse.breed));
+		memcpy(result.data() + 14, &horse.model, sizeof(horse.model));
+		return result;
+	}
+
+	struct Applied
+	{
+		uintptr_t program = 0, address[2] = {};
+		int choice = -1;
+	};
+	static Applied applied[_countof(sources)];
+	static StoryHorseRename::GetScrProgramFn program = nullptr;
+
+	static bool Put(uintptr_t at, const Pair &before, const Pair &after)
+	{
+		Pair current;
+		if (!Satchel_Read(at, current) || current != before) return false;
+		SIZE_T written = 0;
+		const auto dest = reinterpret_cast<void *>(at + 1);
+		const bool ok = WriteProcessMemory(GetCurrentProcess(), dest, after.data() + 1, 17, &written) != FALSE;
+		if (!written || !Satchel_Read(at, current)) return false;
+		if (ok && written == 17 && current == after) return true;
+		Pair partial = before;
+		if (written <= 17)
+		{
+			memcpy(partial.data() + 1, after.data() + 1, written);
+			if (current == partial) WriteProcessMemory(GetCurrentProcess(), dest, before.data() + 1, written, nullptr);
+		}
+		return false;
+	}
+
+	static bool UpdateSource(size_t i, int choice)
+	{
+		const auto &source = sources[i];
+		auto &last = applied[i];
+		if (choice < 0 && last.choice < 0) return true;
+		scrNativeHandler *table = nullptr;
+		uint32_t count = 0, size = 0;
+		Applied next;
+		next.choice = choice;
+		if (!ShopScript::GetLiveTable(program, source.script, table, count, &next.program) ||
+			!Satchel_Read(next.program + 0x1C, size) || size != source.size) return false;
+		Pair current[2];
+		for (int j = 0; j < 2; ++j)
+		{
+			auto p = BlackwaterShops::ScriptPatch::Address(next.program, source.offset[j], sizeof(Pair));
+			next.address[j] = reinterpret_cast<uintptr_t>(p);
+			if (!p || !Satchel_Read(next.address[j], current[j])) return false;
+		}
+		if (current[0] != current[1]) return false;
+		if (current[0] != Values(-1) && (last.choice < 0 || last.program != next.program ||
+			last.address[0] != next.address[0] || last.address[1] != next.address[1] ||
+			current[0] != Values(last.choice))) return false;
+		const Pair target = Values(choice);
+		if (current[0] != target)
+		{
+			if (!Put(next.address[0], current[0], target)) return false;
+			if (!Put(next.address[1], current[1], target))
+			{
+				Put(next.address[0], target, current[0]);
+				return false;
+			}
+		}
+		last = next;
+		return true;
+	}
+
+	static int selected = -1;
+	static unsigned allowed = 0;
+	static bool vacant = false;
+	struct BackupName
+	{
+		int donor = -1;
+		Ped horse = 0;
+		ULONGLONG next = 0, expires = 0, written = 0;
+	};
+	static BackupName pendingName;
+	static ULONGLONG nextBatch = 0, retryProgram = 0;
+	static StallRecords startupHorses;
+
+	static unsigned OnlineMask(const SlotInfo (&slots)[kSlots])
+	{
+		unsigned mask = 0;
+		for (int d = 0; d <= DONOR_3; ++d)
+			if (g_map[d].valid || g_liveHorse[d] >= 0) mask |= 1u << d;
+		const auto &records = g_stallLoaded ? g_stall : startupHorses;
+		for (const auto &h : records)
+		{
+			const int i = h.ownerSlot;
+			if (h.status != 'P' || i < 2 || i > 4 || h.donor < 0 || h.donor > DONOR_3 ||
+				!slots[i].state || slots[i].gender != h.gender ||
+				DonorOfPair(slots[i].breed, slots[i].model) != h.donor) continue;
+			if (h.name == ReadName(i)) mask |= 1u << h.donor;
+		}
+		return mask;
+	}
+
+	static void Choose(const SlotInfo (&slots)[kSlots], uint32_t saddle)
+	{
+		const bool empty = !slots[0].state || !slots[0].model || !slots[0].breed;
+		const unsigned pool = Available(slots, saddle, OnlineMask(slots));
+		if (pool != allowed || (empty && !vacant))
+		{
+			LARGE_INTEGER counter;
+			QueryPerformanceCounter(&counter);
+			selected = Pick(pool, counter.LowPart ^ counter.HighPart);
+			allowed = pool;
+			nextBatch = 0;
+		}
+		vacant = empty;
+	}
+
+	static void TrackBackup(bool active)
+	{
+		if (!vacant) return;
+		if (pendingName.horse || pendingName.donor != selected || pendingName.expires) pendingName = {};
+		if (active && selected >= DONOR_1 && selected <= DONOR_3) pendingName.donor = selected;
+	}
+
+	static bool DefaultBackupName(const string &name, int donor)
+	{
+		if (name.empty() || SameName(name, DefaultHorseName())) return true;
+		const string key = "BREED_MURFREEBROOD_MANGE_0" + to_string(donor + 1);
+		if (SameName(name, WorldMarkers::Label(key + "_BREED", "")) ||
+			SameName(name, WorldMarkers::Label(key, ""))) return true;
+		static const char *const breeds[] = { "APPALOOSA", "NOKOTA", "TENNESSEEWALKER" };
+		return SameName(name, LocalizedBreedName(breeds[donor]));
+	}
+
+	static void NameBackup(const SlotInfo &slot, ULONGLONG now)
+	{
+		auto &p = pendingName;
+		const int d = p.donor;
+		if (d < 0 || vacant) return;
+		if (slot.state != 1 || DonorOfPair(slot.breed, slot.model) != d ||
+			g_map[d].valid || g_liveHorse[d] >= 0 || g_activeStableIndex >= 0 ||
+			(p.expires && now >= p.expires))
+		{
+			p = {};
+			return;
+		}
+		if (now < p.next) return;
+		p.next = now + 100;
+		if (DLC2::GET_IS_LOADING_SCREEN_ACTIVE()) return;
+		if (!p.expires) p.expires = now + 8000;
+		const Ped horse = SlotPed(0);
+		if (!horse || !ENTITY::DOES_ENTITY_EXIST(horse)) return;
+		if ((p.horse && p.horse != horse) || ENTITY::IS_ENTITY_DEAD(horse) ||
+			uint32_t(ENTITY::GET_ENTITY_MODEL(horse)) != slot.model)
+		{
+			p = {};
+			return;
+		}
+		p.horse = horse;
+		uint32_t bond = 0;
+		if (slot.gender != 1 || !RdG(GIdx(0, 372), bond) || bond != 1 ||
+			!PED::_0xA0BC8FAED8CFEB3C(horse) ||
+			invoke<Ped>(0x46FA0AE18F4C7FA9ull, PLAYER::PLAYER_ID()) != horse) return;
+
+		const string nickname = WorldMarkers::Label("BREED_MANGY_BACKUP",
+			LANGUAGE::_GET_CURRENT_LANGUAGE_ID() == 5 ? "Pangar\xC3\xA9 Desnutrido" : "");
+		if (nickname.empty() || nickname.size() > 31) return;
+		const string name = ReadName(0);
+		if (name == nickname && p.written)
+		{
+			if (now - p.written >= 1000) p = {};
+			return;
+		}
+		if (name != nickname && !DefaultBackupName(name, d))
+		{
+			p = {};
+			return;
+		}
+		if (SlotPed(0) != horse || !SameHorseSlot(slot, ReadSlot(0)) || ReadName(0) != name) return;
+		if (name != nickname) WriteNameForce(0, nickname);
+		if (ReadName(0) != nickname) return;
+		invoke<Void>(0x4A48B6E03BABB4ACull, horse, nickname.c_str());
+		p.written = now;
+	}
+
+	static void Restore()
+	{
+		for (size_t i = 0; i < _countof(sources); ++i) UpdateSource(i, -1);
+		selected = -1;
+		allowed = 0;
+		vacant = false;
+		pendingName = {};
+		nextBatch = 0;
+	}
+
+	static void Update(bool early)
+	{
+		const ULONGLONG now = GetTickCount64();
+		if (!program)
+		{
+			if (now < retryProgram) return;
+			retryProgram = now + 1000;
+			program = StoryHorseRename::ResolveGetProgram();
+			if (!program) return;
+		}
+		if (early)
+		{
+			scrNativeHandler *table = nullptr;
+			uint32_t count = 0;
+			if (!ShopScript::GetLiveTable(program, sources[0].script, table, count) &&
+				!ShopScript::GetLiveTable(program, sources[1].script, table, count) &&
+				!ShopScript::GetLiveTable(program, sources[2].script, table, count)) return;
+		}
+		uint32_t mode = 0, saddle = 0;
+		if (!RdG(1572887 + 12, mode)) return;
+		if (mode != UINT32_MAX)
+		{
+			if (selected >= 0) Restore();
+			return;
+		}
+		SlotInfo slots[kSlots];
+		const bool ready = !g_donorMode && RdG(saddleSlot, saddle) && ReadOnlineSlots(slots);
+		if (ready) Choose(slots, saddle);
+		if (selected < 0) return;
+		const bool batch = now >= nextBatch;
+		if (batch) nextBatch = now + 150;
+		const size_t limit = batch ? _countof(sources) : 3;
+		bool active = false;
+		for (size_t i = 0; i < limit; ++i)
+			if (UpdateSource(i, selected)) active = true;
+		if (ready)
+		{
+			TrackBackup(active);
+			if (!early) NameBackup(slots[0], now);
+		}
+	}
+
+	static SRWLOCK startupLock = SRWLOCK_INIT;
+	static bool scriptStarted = false;
+
+	static DWORD WINAPI EarlyStart(void *module)
+	{
+		if (GetPrivateProfileIntA("Config", "Horse_Mangy_Backup", 0, GetIniPath().c_str()) == 1 &&
+			NoAutosaveAlert::Supported(GetModuleHandleW(nullptr)))
+		{
+			for (unsigned attempt = 0; attempt < 30000; ++attempt)
+			{
+				AcquireSRWLockExclusive(&startupLock);
+				const bool stop = scriptStarted;
+				if (!stop)
+				{
+					if (!attempt)
+					{
+						StallFile file(StallPath(), GENERIC_READ, OPEN_EXISTING);
+						uint64_t generation = 0;
+						if (file.handle != INVALID_HANDLE_VALUE && !ReadStallFile(file, startupHorses, generation))
+							startupHorses.clear();
+					}
+#if defined(__clang__) && defined(__MINGW32__)
+					(void)DreamakerSehRun([] { Update(true); });
+#else
+					Update(true);
+#endif
+				}
+				const DWORD delay = stop || selected < 0 || vacant ? 10u : 25u;
+				ReleaseSRWLockExclusive(&startupLock);
+				if (stop) break;
+				Sleep(delay);
+			}
+		}
+		FreeLibraryAndExitThread(static_cast<HMODULE>(module), 0);
+	}
+
+	static void Start(HMODULE module)
+	{
+		HMODULE hold = nullptr;
+		if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(module), &hold)) return;
+		const HANDLE thread = CreateThread(nullptr, 0, EarlyStart, hold, 0, nullptr);
+		if (thread) CloseHandle(thread);
+		else FreeLibrary(hold);
+	}
+
+	static void Begin()
+	{
+		AcquireSRWLockExclusive(&startupLock);
+		scriptStarted = true;
+		nextBatch = 0;
+		ReleaseSRWLockExclusive(&startupLock);
+		Tick();
+	}
+
+	static void Tick()
+	{
+		static const bool supported = NoAutosaveAlert::Supported(GetModuleHandleW(nullptr));
+		if (g_horseMangyBackup && supported) Update(false);
+		else if (selected >= 0) Restore();
+	}
+}
+
 namespace Gunsmith
 {
 	using ShopScript::GetScrProgramFn;
@@ -12464,11 +13815,8 @@ namespace StableUnlocker
 	static bool IsDonorItem(uint32_t item)
 	{
 		for (const auto &donor : kDonors)
-			if (item == donor.breed || item == donor.model) return true;
-		return item == joaat_hash("HORSE_BREED_MURFREEBROOD_MANGE_01") ||
-			item == joaat_hash("HORSE_BREED_MURFREEBROOD_MANGE_02") ||
-			item == joaat_hash("HORSE_BREED_MURFREEBROOD_MANGE_03") ||
-			item == joaat_hash("HORSE_BREED_TENNESSEEWALKER_CHESTNUT");
+			if (item == donor.breed || item == donor.model || item == donor.item) return true;
+		return false;
 	}
 
 	static bool IsEarlyPurchase(uint32_t item, uint32_t region)
@@ -12746,34 +14094,37 @@ namespace WorldMarkers
 	static constexpr int legendarySprite = 0x0DE7D05B;
 	static constexpr int clueSprite = 0x28437426;
 
+	struct Clue { float x, y, z; };
+
 	struct Hunt
 	{
 		const char *label, *title, *fallback;
 		uint32_t model, outfit;
-		int x, y;
+		int start;
 		const char *script;
+		Hash firstObject, scenario;
+		Clue center;
 	};
 
 	static constexpr Hunt hunts[] = {
-		{ "AT_BEAR_LEGENDARY", "CMPNDM_LEGENDARY_BEAR", "Legendary Bharati Grizzly Bear", joaat_hash("A_C_BEAR_01"), joaat_hash("BEAR_LEGENDARY"), 1499, 1706, "hunting_zone_bear_legendary" },
-		{ "AT_BEAVER_LEGENDARY", "CMPNDM_LEGENDARY_BEAVER", "Legendary Beaver", joaat_hash("A_C_BEAVER_01"), joaat_hash("META_OUTFIT_ANIMAL_ALBINO_BEAVER"), 2452, 647, "hunting_zone_beaver" },
-		{ "AT_RAM_LEGENDARY", "CMPNDM_LEGENDARY_RAM", "Legendary Bighorn Ram", joaat_hash("A_C_BIGHORNRAM_01"), joaat_hash("META_OUTFIT_ANIMAL_ALBINO_BIGHORNRAM"), -869, 840, "hunting_zone_big_horn_ram" },
-		{ "AT_BUFFALO_LEGENDARY", "CMPNDM_LEGENDARY_WHITEBUFFALO", "Legendary White Bison", joaat_hash("A_C_BUFFALO_01"), joaat_hash("DISCOVERABLES_WHITE_BUFFALO"), -1690, 1797, "hunting_zone_bison" },
-		{ "AT_BOAR_LEGENDARY", "CMPNDM_LEGENDARY_BOAR", "Legendary Boar", joaat_hash("A_C_BOAR_01"), joaat_hash("META_OUTFIT_ANIMAL_ALBINO_BOAR"), 2423, -242, "hunting_zone_boar" },
-		{ "AT_BUCK_LEGENDARY", "CMPNDM_LEGENDARY_BUCK", "Legendary Buck", joaat_hash("A_C_BUCK_01"), joaat_hash("META_OUTFIT_ANIMAL_ALBINO_BUCK"), -2530, -1, "hunting_zone_buck" },
-		{ "AT_BUFFALO_TATANKA", "CMPNDM_LEGENDARY_TBUFFALO", "Legendary Tatanka Bison", joaat_hash("A_C_BUFFALO_TATANKA_01"), 0, -1854, -2673, "hunting_zone_buffalo_tatanka" },
-		{ "AT_GATOR_BULL", "CMPNDM_LEGENDARY_ALLIGATOR", "Legendary Bullgator", joaat_hash("A_C_ALLIGATOR_02"), 0, 2167, -775, "hunting_zone_bullgator" },
-		{ "AT_COUGAR_LEGENDARY", "CMPNDM_LEGENDARY_COUGAR", "Legendary Cougar", joaat_hash("A_C_COUGAR_01"), joaat_hash("COUGAR_LEGENDARY"), -5928, -3003, "hunting_zone_cougar" },
-		{ "AT_COYOTE_LEGENDARY", "CMPNDM_LEGENDARY_COYOTE", "Legendary Coyote", joaat_hash("A_C_COYOTE_01"), joaat_hash("COYOTE_LEGENDARY"), 928, -586, "hunting_zone_coyote" },
-		{ "AT_ELK_LEGENDARY", "CMPNDM_LEGENDARY_ELK", "Legendary Elk", joaat_hash("A_C_ELK_01"), joaat_hash("META_OUTFIT_ANIMAL_ALBINO_ELK"), 615, 1451, "hunting_zone_elk" },
-		{ "AT_FOX_LEGENDARY", "CMPNDM_LEGENDARY_FOX", "Legendary Fox", joaat_hash("A_C_FOX_01"), joaat_hash("META_OUTFIT_ANIMAL_ALBINO_FOX"), 1313, -992, "hunting_zone_fox" },
-		{ "AT_MOOSE_LEGENDARY", "CMPNDM_LEGENDARY_MOOSE", "Legendary Moose", joaat_hash("A_C_MOOSE_01"), joaat_hash("META_OUTFIT_ANIMAL_ALBINO_MOOSE"), 2762, 2321, "hunting_zone_moose" },
-		{ "AT_PANTHER_LEGENDARY", "CMPNDM_LEGENDARY_PANTHER", "Legendary Giaguaro Panther", joaat_hash("A_C_PANTHER_01"), joaat_hash("PANTHER_LEGENDARY"), 1720, -1965, "hunting_zone_panther_legendary" },
-		{ "AT_PRONGHORN_LEGENDARY", "CMPNDM_LEGENDARY_PRONGHORN", "Legendary Pronghorn", joaat_hash("A_C_PRONGHORN_01"), joaat_hash("META_OUTFIT_ANIMAL_ALBINO_PRONGHORN"), -3833, -3592, "hunting_zone_pronghorn" },
-		{ "AT_WOLF_LEGENDARY", "CMPNDM_LEGENDARY_WOLF", "Legendary Wolf", joaat_hash("A_C_WOLF"), joaat_hash("META_OUTFIT_ANIMAL_LEGENDARY_WOLF"), 212, 1784, "hunting_zone_wolf" },
+		{ "AT_BEAR_LEGENDARY", "CMPNDM_LEGENDARY_BEAR", "Legendary Bharati Grizzly Bear", joaat_hash("A_C_BEAR_01"), joaat_hash("BEAR_LEGENDARY"), 0, "hunting_zone_bear_legendary", joaat_hash("BROKENSTICKS_AA"), 0x33365F9Eu, { 1527.3517f, 1677.0431f, 139.962f } },
+		{ "AT_BEAVER_LEGENDARY", "CMPNDM_LEGENDARY_BEAVER", "Legendary Beaver", joaat_hash("A_C_BEAVER_01"), joaat_hash("META_OUTFIT_ANIMAL_ALBINO_BEAVER"), 1, "hunting_zone_beaver", joaat_hash("BROKENSTICKS_AA"), 0x110FB227u, { 2430.609f, 515.41394f, 73.861374f } },
+		{ "AT_RAM_LEGENDARY", "CMPNDM_LEGENDARY_RAM", "Legendary Bighorn Ram", joaat_hash("A_C_BIGHORNRAM_01"), joaat_hash("META_OUTFIT_ANIMAL_ALBINO_BIGHORNRAM"), 0, "hunting_zone_big_horn_ram", joaat_hash("P_BIGHORNRAMSCAT_01X"), 0xD74C1E0Au, { -1004.7229f, 837.5749f, 118.753265f } },
+		{ "AT_BUFFALO_LEGENDARY", "CMPNDM_LEGENDARY_WHITEBUFFALO", "Legendary White Bison", joaat_hash("A_C_BUFFALO_01"), joaat_hash("DISCOVERABLES_WHITE_BUFFALO"), 0, "hunting_zone_bison", joaat_hash("P_BISONTUFTSFUR01X"), 0xEEB8BB74u, { -1791.3763f, 1706.635f, 238.01125f } },
+		{ "AT_BOAR_LEGENDARY", "CMPNDM_LEGENDARY_BOAR", "Legendary Boar", joaat_hash("A_C_BOAR_01"), joaat_hash("META_OUTFIT_ANIMAL_ALBINO_BOAR"), 0, "hunting_zone_boar", joaat_hash("P_BOARSCAT01X"), 0xEC552CE8u, { 2401.472f, -255.47527f, 40.931503f } },
+		{ "AT_BUCK_LEGENDARY", "CMPNDM_LEGENDARY_BUCK", "Legendary Buck", joaat_hash("A_C_BUCK_01"), joaat_hash("META_OUTFIT_ANIMAL_ALBINO_BUCK"), 2, "hunting_zone_buck", joaat_hash("P_BUCKTUFTS01X"), 0x3F13FE4Du, { -2564.2363f, 37.49322f, 167.42665f } },
+		{ "AT_BUFFALO_TATANKA", "CMPNDM_LEGENDARY_TBUFFALO", "Legendary Tatanka Bison", joaat_hash("A_C_BUFFALO_TATANKA_01"), 0, 1, "hunting_zone_buffalo_tatanka", joaat_hash("P_BISONSCAT01X"), 0xFAEF7596u, { -1950.7169f, -2696.6626f, 66.23487f } },
+		{ "AT_GATOR_BULL", "CMPNDM_LEGENDARY_ALLIGATOR", "Legendary Bullgator", joaat_hash("A_C_ALLIGATOR_02"), 0, 0, "hunting_zone_bullgator", joaat_hash("BROKENSTICKS_AB"), 0x5F842B50u, { 2152.3945f, -796.77936f, 40.541782f } },
+		{ "AT_COUGAR_LEGENDARY", "CMPNDM_LEGENDARY_COUGAR", "Legendary Cougar", joaat_hash("A_C_COUGAR_01"), joaat_hash("COUGAR_LEGENDARY"), 2, "hunting_zone_cougar", joaat_hash("P_COUGARSCAT01X"), 0x733C0E17u, { -5923.7285f, -2994.9214f, -5.584616f } },
+		{ "AT_COYOTE_LEGENDARY", "CMPNDM_LEGENDARY_COYOTE", "Legendary Coyote", joaat_hash("A_C_COYOTE_01"), joaat_hash("COYOTE_LEGENDARY"), 3, "hunting_zone_coyote", joaat_hash("P_COYOTESCAT01X"), 0xBBA14047u, { 813.35205f, -482.54025f, 82.588455f } },
+		{ "AT_ELK_LEGENDARY", "CMPNDM_LEGENDARY_ELK", "Legendary Elk", joaat_hash("A_C_ELK_01"), joaat_hash("META_OUTFIT_ANIMAL_ALBINO_ELK"), 0, "hunting_zone_elk", joaat_hash("P_ELKSCAT01X"), 0x672C1AD6u, { 743.28644f, 1682.3197f, 222.12613f } },
+		{ "AT_FOX_LEGENDARY", "CMPNDM_LEGENDARY_FOX", "Legendary Fox", joaat_hash("A_C_FOX_01"), joaat_hash("META_OUTFIT_ANIMAL_ALBINO_FOX"), 2, "hunting_zone_fox", joaat_hash("P_FOXSCAT01X"), 0x9149E833u, { 1317.1707f, -1001.0898f, 68.89341f } },
+		{ "AT_MOOSE_LEGENDARY", "CMPNDM_LEGENDARY_MOOSE", "Legendary Moose", joaat_hash("A_C_MOOSE_01"), joaat_hash("META_OUTFIT_ANIMAL_ALBINO_MOOSE"), 1, "hunting_zone_moose", joaat_hash("EAG_EYE_TRCK_MOOSE_AA"), 0x48213AA8u, { 2757.778f, 2245.8699f, 156.7025f } },
+		{ "AT_PANTHER_LEGENDARY", "CMPNDM_LEGENDARY_PANTHER", "Legendary Giaguaro Panther", joaat_hash("A_C_PANTHER_01"), joaat_hash("PANTHER_LEGENDARY"), 2, "hunting_zone_panther_legendary", joaat_hash("P_PANTHESCAT01X"), 0x86A4D9C6u, { 1686.575f, -1973.8682f, 45.093746f } },
+		{ "AT_PRONGHORN_LEGENDARY", "CMPNDM_LEGENDARY_PRONGHORN", "Legendary Pronghorn", joaat_hash("A_C_PRONGHORN_01"), joaat_hash("META_OUTFIT_ANIMAL_ALBINO_PRONGHORN"), 0, "hunting_zone_pronghorn", joaat_hash("P_PRONGHORNTUFTSFUR01X"), 0xDCEDBA0Du, { -3855.711f, -3600.1743f, 46.326954f } },
+		{ "AT_WOLF_LEGENDARY", "CMPNDM_LEGENDARY_WOLF", "Legendary Wolf", joaat_hash("A_C_WOLF"), joaat_hash("META_OUTFIT_ANIMAL_LEGENDARY_WOLF"), 2, "hunting_zone_wolf", joaat_hash("P_WOLFSCAT01X"), 0xB231054Bu, { 201.04892f, 1875.0583f, 203.60744f } },
 	};
 
-	struct Clue { float x, y, z; };
 	static constexpr Clue trails[][3][4] = {
 		{
 			{ { 1496.182f, 1691.789f, 139.896f } },
@@ -12857,6 +14208,22 @@ namespace WorldMarkers
 	};
 	static_assert(_countof(trails) == _countof(hunts), "Hunt trails");
 
+	struct HuntVisit
+	{
+		int next = -1, waiting = -1, held = 0;
+		unsigned tried = 0;
+		uint32_t elapsed = 0, previous = 0;
+		bool opened = false, launch = false;
+
+		void CancelWait()
+		{
+			elapsed = 0;
+			waiting = -1;
+			launch = false;
+		}
+	};
+	static HuntVisit huntVisits[_countof(hunts)] = {};
+
 	static int ActiveClues(Vector3 (&positions)[10])
 	{
 		constexpr int volumes = 36581;
@@ -12874,40 +14241,32 @@ namespace WorldMarkers
 		return n;
 	}
 
-	static const Clue &NextClue(MarkerEntry &marker, const Vector3 &player, const Vector3 *positions, int n, int &tracking)
+	static const Clue *NextClue(int index, const Vector3 &player, const Vector3 *positions, int n, int &tracking)
 	{
-		const int index = marker.legend;
-		const auto &path = trails[index];
-		const Clue *best = &path[0][0];
-		float distance = 0.0f;
-		int priority = -1;
-		for (int stage = 0; stage < 3; ++stage)
+		for (int stage = 2; n && stage > 0; --stage)
 		{
-			for (const auto &clue : path[stage])
+			const Clue *best = nullptr;
+			float distance = 0.0f;
+			for (const auto &clue : trails[index][stage])
 			{
-				if (clue.x == 0 && clue.y == 0) break;
-				bool active = false;
+				if (!clue.x && !clue.y) break;
 				for (int i = 0; i < n; ++i)
 				{
 					const float x = positions[i].x - clue.x, y = positions[i].y - clue.y, z = positions[i].z - clue.z;
-					if (x * x + y * y + z * z < 1.0f) { active = true; break; }
-				}
-				if (!active && stage != 0) continue;
-				const int rank = active ? stage + 1 : 0;
-				const float dx = clue.x - (active ? player.x : float(hunts[index].x));
-				const float dy = clue.y - (active ? player.y : float(hunts[index].y));
-				const float d = dx * dx + dy * dy;
-				if (rank > priority || (rank == priority && d < distance))
-				{
-					best = &clue;
-					distance = d;
-					priority = rank;
+					if (!(x * x + y * y + z * z < 1.0f)) continue;
+					const float dx = player.x - clue.x, dy = player.y - clue.y, dz = player.z - clue.z;
+					const float d = dx * dx + dy * dy + dz * dz;
+					if (!best || d < distance) { best = &clue; distance = d; }
+					break;
 				}
 			}
+			if (best)
+			{
+				tracking = index;
+				return best;
+			}
 		}
-		marker.sprite = priority > 0 ? clueSprite : legendarySprite;
-		if (priority > 1) tracking = index;
-		return *best;
+		return nullptr;
 	}
 
 	enum TrophyId
@@ -12944,6 +14303,7 @@ namespace WorldMarkers
 
 	using HorseRaceProgress::rivals;
 	using HorseRaceProgress::riderAtPoint;
+	static constexpr Hash raceOverlays[] = { 0x508D5857u, 0x7B482DD0u, 0xDD10F160u, 0x99B56AAAu };
 
 	struct EncounterTarget
 	{
@@ -12953,7 +14313,34 @@ namespace WorldMarkers
 	static EncounterTarget activeRace;
 	static Ped activeEscort = 0;
 
-	static bool removed[_countof(horses)] = {};
+	struct SiteVisit
+	{
+		uint32_t elapsed = 0, previous = 0;
+		bool waiting = false, removed = false;
+
+		void CancelWait()
+		{
+			elapsed = 0;
+			waiting = false;
+		}
+
+		bool Hide(float distance2, uint32_t now, bool check)
+		{
+			if (removed) return true;
+			if (!(distance2 <= RoadEncounters::visitRadius2)) CancelWait();
+			else if (!check) waiting = false;
+			else
+			{
+				if (waiting && now - previous <= 1500u) elapsed += now - previous;
+				previous = now;
+				waiting = true;
+				removed = elapsed >= 5000u;
+			}
+			return removed;
+		}
+	};
+
+	static SiteVisit horseVisits[_countof(horses)] = {};
 	static ULONGLONG nextScan = 0;
 
 	static bool ValidText(const string &s)
@@ -13001,6 +14388,185 @@ namespace WorldMarkers
 	static constexpr float earringSites[][2] = {{1371, -873}, {-1816, 658}, {2254, -787}};
 	static constexpr int hillHaven = 0;
 	static constexpr int otherEarring = int(_countof(earringSites));
+
+	struct PamphletSite
+	{
+		const char *label, *fallback;
+		Hash chest;
+		Clue point;
+		Hash item = joaat_hash(label);
+	};
+
+	static constexpr PamphletSite pamphlets[] = {
+		{ "DOCUMENT_PAMPHLET_DYNAMITE_ARROW", "Dynamite Arrow Pamphlet", joaat_hash("wilderness_chest_54"), { 448.369f, 2153.928f, 240.872f } },
+		{ "DOCUMENT_PAMPHLET_HOMING_TOMAHAWK", "Homing Tomahawk Pamphlet", joaat_hash("wilderness_chest_60"), { 1249.9709f, 1154.597f, 150.249f } },
+		{ "DOCUMENT_PAMPHLET_INCENDIARY_BUCKSHOT", "Incendiary Buckshot Pamphlet", joaat_hash("wilderness_chest_61"), { 2887.4819f, -252.161f, 41.911f } },
+		{ "DOCUMENT_PAMPHLET_POISON_ARROW", "Poison Arrow Pamphlet", joaat_hash("wilderness_chest_55"), { 741.367f, 1820.153f, 236.139f } },
+		{ "DOCUMENT_PAMPHLET_POISON_THROWING_KNIFE", "Poison Throwing Knife Pamphlet", joaat_hash("wilderness_chest_24"), { 2800.614f, -1014.401f, 43.758f } },
+		{ "DOCUMENT_PAMPHLET_SLUG_EXPLOSIVE", "Explosive Slug Pamphlet", joaat_hash("wilderness_chest_66"), { -5086.71f, -2522.6909f, -12.228f } },
+		{ "DOCUMENT_PAMPHLET_SPECIAL_HORSE_MEDICINE", "Special Horse Medicine Pamphlet", joaat_hash("wilderness_chest_04"), { 2464.7f, 283.704f, 70.008f } },
+		{ "DOCUMENT_PAMPHLET_SPECIAL_HORSE_REVIVER", "Special Horse Reviver Pamphlet", joaat_hash("wilderness_chest_51"), { 1334.137f, -912.142f, 61.269f } },
+		{ "DOCUMENT_PAMPHLET_SPECIAL_HORSE_STIMULANT", "Special Horse Stimulant Pamphlet", joaat_hash("wilderness_chest_33"), { -342.274f, -153.155f, 49.626f } },
+		{ "DOCUMENT_PAMPHLET_SPECIAL_MEDICINE", "Special Health Cure Pamphlet", joaat_hash("wilderness_chest_49"), { 1261.485f, 1296.033f, 216.101f } },
+		{ "DOCUMENT_PAMPHLET_SPECIAL_RESTORATIVE", "Special Bitters Pamphlet", joaat_hash("wilderness_chest_26"), { -2259.0181f, -624.219f, 162.016f } },
+		{ "DOCUMENT_PAMPHLET_SPECIAL_SNAKE_OIL", "Special Snake Oil Pamphlet", joaat_hash("wilderness_chest_74"), { 1460.1949f, -477.877f, 73.383f } },
+		{ "DOCUMENT_PAMPHLET_SPECIAL_TONIC", "Special Miracle Tonic Pamphlet", joaat_hash("wilderness_chest_53"), { -2264.2759f, 380.875f, 176.049f } },
+		{ "DOCUMENT_PAMPHLET_VOLATILE_DYNAMITE", "Volatile Dynamite Pamphlet", joaat_hash("wilderness_chest_50"), { 1474.093f, 809.983f, 99.261f } },
+		{ "DOCUMENT_PAMPHLET_VOLATILE_MOLOTOV", "Volatile Fire Bottle Pamphlet", joaat_hash("wilderness_chest_56"), { -257.081f, 106.407f, 61.312f } },
+	};
+
+	static constexpr Clue dreamcatchers[] = {
+		{ -941.5482f, 1011.4495f, 198.416f },
+		{ -490.2726f, 1355.5359f, 205.7345f },
+		{ 299.3675f, 1795.3009f, 197.5344f },
+		{ 1884.7041f, 1927.3337f, 249.5903f },
+		{ 2549.5059f, 1624.2812f, 93.5729f },
+		{ 2489.881f, 1375.1556f, 107.1609f },
+		{ 2657.0615f, 1286.7151f, 117.8777f },
+		{ 2577.3848f, 1161.8445f, 158.058f },
+		{ 2342.9253f, 844.4003f, 82.3675f },
+		{ 1698.3235f, 719.6797f, 125.0664f },
+		{ 1986.1445f, -208.0823f, 51.4904f },
+		{ 1263.5956f, 528.7397f, 88.8471f },
+		{ 1626.3717f, -0.4718f, 87.7166f },
+		{ 1562.5807f, -219.7309f, 84.4919f },
+		{ 111.1142f, 639.3316f, 125.9073f },
+		{ -20.3564f, 217.8298f, 109.194f },
+		{ 714.7566f, 22.1708f, 154.0224f },
+		{ -547.9435f, 557.9953f, 104.2689f },
+		{ -540.1378f, 256.6357f, 44.7136f },
+		{ -525.3924f, -277.1231f, 62.9066f },
+	};
+
+	static bool PcContent()
+	{
+		return invoke<BOOL>(0xC4B660C7B6040E75ull, joaat_hash("SP_GAME_CONTENT_PC_TIMED_EXCLUSIVE")) != 0;
+	}
+
+	namespace GangPins
+	{
+		struct Hideout { int region, gang; Clue point; Hash key; };
+		static constexpr Hideout bases[] = {
+			{9, 2, {1897.0f, -1864.0f, 43.0f}, joaat_hash("SHADY_BELLE")},
+			{16, 0, {-2209.862f, 721.401f, 126.677f}, joaat_hash("HANGING_DOG_RANCH")},
+			{36, 0, {-54.0f, 1233.0f, 170.0f}, joaat_hash("SIX_POINT_CABIN")},
+			{79, 1, {2358.009f, 1385.962f, 95.184f}, joaat_hash("BEAVER_HOLLOW")},
+			{125, 5, {-3959.88f, -2132.15f, -5.32f}, joaat_hash("TWIN_ROCKS")},
+			{127, 5, {-1399.0f, -2316.64f, 54.39f}, joaat_hash("THIEVES_LANDING")},
+			{118, 5, {-4218.855f, -3453.422f, 39.444f}, joaat_hash("FORT_MERCER")},
+			{129, 5, {-5423.8f, -3668.253f, -17.529f}, joaat_hash("SOLOMONS_FOLLY")},
+			{114, 5, {-6015.963f, -3221.075f, 5.477f}, joaat_hash("GAPTOOTH_BREACH")},
+		};
+		static void Add()
+		{
+			static const char *const titles[] = {"0x0353BAEA", "0xF41CC6F9", "0xE9D0547B",
+				"0x1F88355B", "0x82CB60DD", "0x3D9A1AE6"};
+			static const char *const names[] = {"O'Driscolls", "Murfree Brood", "Lemoyne Raiders",
+				"Skinner Brothers", "Laramie Gang", "Del Lobos"};
+			const string hideout = Label("0xE66E67CE", "Gang Hideout");
+			for (int i = 0; i < int(_countof(bases)); ++i)
+			{
+				const auto &b = bases[i];
+				MarkerEntry m;
+				m.hideout = i;
+				m.sprite = static_cast<int>(0xA73D2720u);
+				m.x = b.point.x;
+				m.y = b.point.y;
+				m.z = b.point.z;
+				m.name = hideout + " - " + Label(titles[b.gang], names[b.gang]);
+				g_markers.push_back(m);
+				if (b.region == 16)
+				{
+					m.laramie = true;
+					m.name = hideout + " - " + Label(titles[4], names[4]);
+					g_markers.push_back(m);
+				}
+			}
+		}
+	}
+
+	namespace TreasurePins
+	{
+		struct Trail
+		{
+			const char *label, *fallback;
+			Hash reward;
+			int count;
+			Hash maps[4];
+			Clue points[5];
+		};
+		static constexpr Trail trails[] = {
+			{"COL_TH_SUB_JACK_HALL", "Jack Hall Gang", 0xD6791CBBu, 3,
+				{joaat_hash("DOCUMENT_TREASURE_MAP_01"), joaat_hash("DOCUMENT_TREASURE_MAP_02"), joaat_hash("DOCUMENT_TREASURE_MAP_03")},
+				{{-584.084f, -402.177f, 78.930f}, {-367.073f, 300.103f, 89.399f}, {131.066f, 1828.480f, 199.709f}, {1619.196f, 1487.477f, 145.235f}}},
+			{"COL_TH_SUB_HIGH_STAKES", "High Stakes", 0x5F172DE1u, 3,
+				{joaat_hash("DOCUMENT_TREASURE_MAP_04"), joaat_hash("DOCUMENT_TREASURE_MAP_05"), joaat_hash("DOCUMENT_TREASURE_MAP_06")},
+				{{-1164.743f, 413.032f, 59.786f}, {-1043.863f, 422.021f, 46.767f}, {-948.708f, 1634.250f, 243.932f}, {416.896f, 1603.250f, 186.269f}}},
+			{"COL_TH_SUB_POISONOUS_TRAIL", "The Poisonous Trail", 0x87CB8069u, 3,
+				{joaat_hash("DOCUMENT_TREASURE_MAP_07"), joaat_hash("DOCUMENT_TREASURE_MAP_08"), joaat_hash("DOCUMENT_TREASURE_MAP_09")},
+				{{-948.567f, 2170.226f, 341.244f}, {1099.800f, -648.547f, 97.832f}, {2675.020f, 424.892f, 81.822f}, {2315.730f, 1051.170f, 66.878f}}},
+			{"COL_TH_SUB_TRESOR_DES_MORTS", "Le Trésor des Morts", 0x7A8DE5EAu, 2,
+				{joaat_hash("DOCUMENT_TREASURE_MAP_10"), joaat_hash("DOCUMENT_TREASURE_MAP_11")},
+				{{-323.033f, -150.193f, 50.885f}, {2326.717f, -1513.747f, 42.936f}, {2687.097f, -1064.525f, 45.891f}}},
+			{"COL_TH_SUB_ELEMENTAL_TRAIL", "The Elemental Trail", 0xCBA5081Bu, 3,
+				{joaat_hash("DOCUMENT_TREASURE_MAP_13"), joaat_hash("DOCUMENT_TREASURE_MAP_14"), joaat_hash("DOCUMENT_TREASURE_MAP_15")},
+				{{-6325.941f, -3671.488f, -13.461f}, {-2775.088f, -3209.429f, -7.995f}, {-5216.411f, -3442.451f, -16.056f}, {-3309.310f, -2840.246f, -6.908f}}},
+			{"COL_TH_SUB_LANDMARKS_OF_RICHES", "Landmarks of Riches", 0x3A24E64Du, 4,
+				{joaat_hash("DOCUMENT_TREASURE_MAP_16"), joaat_hash("DOCUMENT_TREASURE_MAP_17"), joaat_hash("DOCUMENT_TREASURE_MAP_18"), joaat_hash("DOCUMENT_TREASURE_MAP_19")},
+				{{-2936.589f, -138.644f, 199.232f}, {2415.474f, -738.765f, 45.443f}, {745.325f, 1819.233f, 241.205f}, {1499.408f, -1836.724f, 56.816f}, {-2154.840f, 78.239f, 309.889f}}},
+		};
+		enum { JackHall, HighStakes, Poisonous, Morts, Elemental, Landmarks, Torn, Sketch };
+
+		static void Add()
+		{
+			for (int i = 0; i <= Sketch; ++i)
+			{
+				MarkerEntry m;
+				m.treasure = i;
+				m.sprite = static_cast<int>(0xBC1E4FC8u);
+				if (i == Torn) m.name = Label("0x1C8DB9C9", "Mended Treasure Map");
+				else if (i == Sketch) m.name = Label("DOCUMENT_MAP_TOWNSECRET_ASB", "Sketched Map");
+				else m.name = Label(trails[i].label, trails[i].fallback);
+				g_markers.push_back(m);
+			}
+		}
+	}
+
+	static void AddCollectibles()
+	{
+		if (g_gangs) GangPins::Add();
+		if (g_treasureMaps) TreasurePins::Add();
+		if (g_pamphlets)
+		{
+			for (int i = 0; i < int(_countof(pamphlets)); ++i)
+			{
+				const auto &site = pamphlets[i];
+				MarkerEntry m;
+				m.pamphlet = i;
+				m.sprite = 0x23098844;
+				m.name = Label(site.label, site.fallback);
+				m.x = site.point.x;
+				m.y = site.point.y;
+				m.z = site.point.z;
+				g_markers.push_back(m);
+			}
+		}
+		if (g_dreamcatchers)
+		{
+			const string name = Label("DISCO_DREAM", "Dreamcatchers");
+			for (size_t i = 0; i < _countof(dreamcatchers); ++i)
+			{
+				MarkerEntry m;
+				m.dreamcatcherBit = 2u << i;
+				m.sprite = static_cast<int>(0x866B73BEu);
+				m.name = name;
+				m.x = dreamcatchers[i].x;
+				m.y = dreamcatchers[i].y;
+				m.z = dreamcatchers[i].z;
+				g_markers.push_back(m);
+			}
+		}
+	}
 
 	static void AddTrinkets(const string &path)
 	{
@@ -13089,13 +14655,17 @@ namespace WorldMarkers
 		}
 		if (!g_horseRaces) return;
 		const string race = Label("MP_RACE", Literal("Horse Race"));
-		for (int i = 0; i < int(_countof(rivals)); ++i)
+		for (int r = 0; r < int(_countof(rivals)); ++r)
 		{
 			MarkerEntry m;
-			m.rival = i;
 			m.sprite = 0x21A4EFD3;
-			m.name = race + " x " + Label(rivals[i].breed, rivals[i].fallback);
-			g_markers.push_back(m);
+			m.name = race + " x " + Label(rivals[r].breed, rivals[r].fallback);
+			for (int i = 0; i < int(_countof(riderAtPoint)); ++i)
+			{
+				if (riderAtPoint[i] != r) continue;
+				m.racePoint = i;
+				g_markers.push_back(m);
+			}
 		}
 	}
 
@@ -13121,8 +14691,10 @@ namespace WorldMarkers
 			const auto &site = hunts[i];
 			MarkerEntry m;
 			m.legend = i;
-			m.x = float(site.x);
-			m.y = float(site.y);
+			const auto &start = trails[i][0][site.start];
+			m.x = start.x;
+			m.y = start.y;
+			m.z = start.z;
 			m.sprite = legendarySprite;
 			const string title = Label(site.title, "");
 			m.name = "* " + (title.empty() ? Label(site.label, site.fallback) : title) + " *";
@@ -13325,6 +14897,8 @@ namespace WorldMarkers
 				if (alive && reviver == player)
 				{
 					if (elapsed < 1000u || (elapsed < 15000u && invoke<BOOL>(0x7FC84E85D98F063Dull, player))) return;
+					auto &route = RoadEncounters::selected.escort;
+					if (route.encountered && !route.responded) route.Finish();
 					if (ITEMS::_0x13D234A2A3F66E63(player) == kSatchelStoryInventory && !ITEMS::_0x7C7E4AB748EA3B07() &&
 						TonicCount(item) == amount)
 						ITEMS::_0xB4158C8C9A3B5DCE(kSatchelStoryInventory, item, 1, joaat_hash("REMOVE_REASON_DEFAULT"));
@@ -13342,12 +14916,25 @@ namespace WorldMarkers
 	static MarkerEntry escortNumber;
 	static ULONGLONG escortNumberUntil = 0;
 
-	namespace HuntArea { static void Clear(); }
+	namespace HuntArea
+	{
+		static int watch = -1;
+		static void Clear();
+		static void Release(int index);
+	}
 
 	static void ClearBlips()
 	{
 		g_markersReady = false;
+		RoadEncounters::ReleaseRaceBlock();
 		HuntArea::Clear();
+		HuntArea::watch = -1;
+		for (int i = 0; i < int(_countof(hunts)); ++i)
+		{
+			HuntArea::Release(i);
+			huntVisits[i] = {};
+		}
+		for (auto &visit : horseVisits) visit.CancelWait();
 		Drop(escortNumber);
 		EscortAid::Clear();
 		for (auto &m : g_markers) Drop(m);
@@ -13358,43 +14945,61 @@ namespace WorldMarkers
 	static void Reset(bool newSession)
 	{
 		ClearBlips();
-		for (auto &m : g_markers) m.target = 0;
+		for (auto &m : g_markers)
+		{
+			m.target = 0;
+			if (m.treasure < 0) m.inspected = false;
+		}
 		InterlockedExchange(&pending, 0);
-		std::fill_n(removed, _countof(removed), false);
+		if (newSession) for (auto &visit : horseVisits) visit = {};
 		activeRace = {};
 		activeEscort = 0;
-		RoadEncounters::selected.ResetRaces();
+		if (newSession) RoadEncounters::selected.ResetRaces();
 		RoadEncounters::ReleaseEscortBlock();
 		if (newSession) RoadEncounters::selected.escort = {};
 	}
 
-	static bool SetEncounterTarget(MarkerEntry &m, const RoadEncounters::EscortSites &escort)
+	static bool SetEncounterTarget(MarkerEntry &m, const RoadEncounters::EscortSites &escort, const Vector3 &pos)
 	{
 		m.target = 0;
-		if (m.rival >= 0)
+		if (m.racePoint >= 0)
 		{
-			if (activeRace.ped && riderAtPoint[activeRace.point] == m.rival)
-			{
-				m.target = activeRace.ped;
-				return true;
-			}
-			const int i = RoadEncounters::selected.races[m.rival].point;
-			if (i < 0) return false;
+			const int i = m.racePoint;
+			auto &route = RoadEncounters::selected.races[riderAtPoint[i]];
+			int n = route.Number(i);
 			const auto &p = HorseRaceProgress::points[i];
 			m.x = p[0];
 			m.y = p[1];
 			m.z = p[2];
+			if (activeRace.ped)
+			{
+				if (activeRace.point != i) return false;
+				m.target = activeRace.ped;
+				n = route.count;
+				if (!route.reachedFinal)
+				{
+					const auto rider = ENTITY::GET_ENTITY_COORDS(m.target, TRUE, TRUE);
+					if (RoadEncounters::Distance2(pos, rider.x, rider.y) <= RoadEncounters::visitRadius2)
+						route.reachedFinal = true;
+				}
+			}
+			else if (!n) return false;
+			if (n == route.count && RoadEncounters::Distance2(pos, m.x, m.y) <= RoadEncounters::visitRadius2)
+				route.reachedFinal = true;
+			const bool reached = (route.waiting && route.Point() == i) || (n == route.count && route.reachedFinal);
+			m.overlay = !reached && n > 0 && n <= int(_countof(raceOverlays)) ? raceOverlays[n - 1] : 0;
 			return true;
 		}
+		const auto &route = RoadEncounters::selected.escort;
+		if (route.Cooling()) return false;
 		if (activeEscort)
 		{
 			m.target = activeEscort;
 			return true;
 		}
-		const auto &route = RoadEncounters::selected.escort;
-		const bool reserved = route.Tenth();
-		if (!reserved && !escort.Available(route.point)) return false;
-		const auto &p = reserved ? route.reserved : escort.points[route.point];
+		const int site = route.Target();
+		if (route.encountered || !escort.Valid(site)) return false;
+		const auto &p = escort.points[site];
 		m.x = p.x;
 		m.y = p.y;
 		m.z = p.z;
@@ -13404,6 +15009,8 @@ namespace WorldMarkers
 	static void Show(MarkerEntry &m, float x, float y, float z)
 	{
 		const int sprite = (m.legend >= 0 && m.target) ? legendarySprite : (m.sprite ? m.sprite : 0x393F91E2);
+		if ((m.racePoint >= 0 || m.escort) && !m.target && m.blip && (x != m.lastX || y != m.lastY || z != m.lastZ))
+			Drop(m);
 		const bool create = !m.blip || !RADAR::DOES_BLIP_EXIST(m.blip);
 		if (create)
 		{
@@ -13419,6 +15026,21 @@ namespace WorldMarkers
 			RADAR::SET_BLIP_SPRITE(m.blip, sprite, TRUE);
 			if (!m.name.empty()) RADAR::_0x9CB1A1623062F402(m.blip, reinterpret_cast<Any *>(const_cast<char *>(m.name.c_str())));
 			m.currentSprite = sprite;
+		}
+		if (m.racePoint >= 0)
+		{
+			if (create) m.currentOverlay = 0;
+			if (m.currentOverlay != m.overlay)
+			{
+				if (m.currentOverlay && !invoke<BOOL>(0xB059D7BD3D78C16Full, m.blip, m.currentOverlay))
+				{
+					Drop(m);
+					return;
+				}
+				m.currentOverlay = 0;
+				if (m.overlay && invoke<BOOL>(0x662D364ABF16DE2Full, m.blip, m.overlay))
+					m.currentOverlay = m.overlay;
+			}
 		}
 		m.lastX = x;
 		m.lastY = y;
@@ -13450,6 +15072,137 @@ namespace WorldMarkers
 		if (!mission) return 0;
 		if (!RdG(12106 + 1 + static_cast<int>(mission) * 7 + 1, state) || state > 6) return -1;
 		return static_cast<int>(state);
+	}
+
+	namespace GangPins
+	{
+		struct Compendium
+		{
+			struct Table
+			{
+				uintptr_t buckets;
+				uint32_t capacity, pad, count, reserved;
+			};
+			struct Node
+			{
+				Hash key;
+				uint8_t found;
+				uintptr_t next;
+			};
+			struct Array
+			{
+				uintptr_t data;
+				uint16_t count, capacity;
+			};
+			struct Record
+			{
+				uintptr_t type;
+				Hash name;
+				uint8_t fields[0x60 - 12];
+				Table hideouts;
+			};
+			static_assert(sizeof(Node) == 16 && sizeof(Table) == 24 && sizeof(Record) == 0x78, "Gang record");
+			Table hideouts[6] = {};
+
+			static int Found(const Table &table, Hash key)
+			{
+				if (!table.buckets || !table.capacity || table.capacity > 128 || !table.count || table.count > 5) return -1;
+				uintptr_t node;
+				if (!Satchel_Read(table.buckets + (key % table.capacity) * sizeof(node), node)) return -1;
+				for (uint32_t i = 0; node && i < table.count; ++i)
+				{
+					Node item;
+					if (!Satchel_Read(node, item) || item.found > 1) return -1;
+					if (item.key == key) return item.found;
+					node = item.next;
+				}
+				return -1;
+			}
+
+			void Read()
+			{
+				const uintptr_t image = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+				uintptr_t manager, type;
+				uint32_t stamp, version;
+				Array categories;
+				if (!image || !Satchel_Read(image + 0x1A8, stamp) || stamp != 0x65EEC92E ||
+					!Satchel_Read(image + 0x3EB81A0, manager) || !manager ||
+					!Satchel_Read(manager, type) || type != image + 0x33F0A78 ||
+					!Satchel_Read(manager + 0x178, version) || version != 4 ||
+					!Satchel_Read(manager + 0x180, categories) || !categories.data ||
+					!categories.count || categories.count > categories.capacity || categories.capacity > 32) return;
+
+				static constexpr Hash names[] = {
+					joaat_hash("GANG_ODRISCOLL"), joaat_hash("GANG_INBRED"), joaat_hash("GANG_EXCONFED"),
+					joaat_hash("GANG_SAVAGES"), joaat_hash("GANG_RANCHERS"), joaat_hash("GANG_BANDITOS")
+				};
+				uintptr_t list[32];
+				if (!Satchel_Read(categories.data, list, categories.count * sizeof(uintptr_t))) return;
+				for (unsigned i = 0; i < categories.count; ++i)
+				{
+					Hash title;
+					if (!list[i] || !Satchel_Read(list[i], type) || type != image + 0x33F1CE0 ||
+						!Satchel_Read(list[i] + 12, title) || title != joaat_hash("PM_SCR_COMP_GANGS")) continue;
+					Array entries;
+					uintptr_t records[_countof(names)];
+					if (!Satchel_Read(list[i] + 0x40, entries) || entries.count != _countof(names) ||
+						entries.capacity < entries.count || !entries.data || !Satchel_Read(entries.data, records)) return;
+					for (uintptr_t address : records)
+					{
+						Record r;
+						if (!address || !Satchel_Read(address, r) || r.type != image + 0x33F1BD8) continue;
+						for (size_t j = 0; j < _countof(names); ++j)
+							if (r.name == names[j])
+							{
+								hideouts[j] = r.hideouts;
+								break;
+							}
+					}
+					return;
+				}
+			}
+		};
+
+		struct Progress
+		{
+			bool john = false, ready = false;
+			uint32_t gang[6] = {};
+			Compendium book;
+
+			void Read()
+			{
+				uint32_t hero, size;
+				if (!RdG(40 + 39, hero) || (hero != joaat_hash("player_zero") && hero != joaat_hash("player_three")) ||
+					!RdG(40 + 9571, size) || size < 6) return;
+				john = hero == joaat_hash("player_three");
+				for (int i = 0; i < 6; ++i)
+					if (!RdG(40 + 9571 + 1 + i * 10 + 1, gang[i])) return;
+				book.Read();
+				ready = true;
+			}
+
+			bool Hideout(const MarkerEntry &m) const
+			{
+				const auto &b = bases[m.hideout];
+				if (!ready || gang[m.laramie ? 4 : b.gang] == 5 || (b.region == 16 && m.laramie != john)) return false;
+				uint32_t home, blocked;
+				if (!RdG(40 + 4283 + 1, home) ||
+					home == uint32_t(b.region) || !RdG(23118 + 1 + b.region * 11, blocked) || (blocked & 256u)) return false;
+				const int seen = Compendium::Found(book.hideouts[m.laramie ? 4 : b.gang],
+					m.laramie ? joaat_hash("HANGING_DOG_RANCH_LARAMIE") : b.key);
+				if (seen == 1) return false;
+				if (seen < 0 && !m.laramie)
+				{
+					uint32_t size, flags;
+					if (RdG(40 + 11864, size) && size >= _countof(bases) &&
+						RdG(40 + 11864 + 1 + m.hideout * 2 + 1, flags) && (flags & 16u)) return false;
+				}
+				if (b.region == 36 && (john || StoryMissionState(1347702, 63) < 5 || StoryMissionState(1835011, 76) >= 5)) return false;
+				if (b.region == 125 && !invoke<BOOL>(0xC4B660C7B6040E75ull, joaat_hash("SP_GAME_CONTENT_EDITION_SPECIAL"))) return false;
+				if ((b.region == 114 || b.region == 129) && !PcContent()) return false;
+				return true;
+			}
+		};
 	}
 
 	static bool BeaverHuntAllowed()
@@ -13528,6 +15281,218 @@ namespace WorldMarkers
 			if (escortNumber.blip == b) return true;
 			for (const auto &m : g_markers) if (m.blip == b) return true;
 			for (const auto &pin : RamHerbs::active) if (pin.blip == b) return true;
+			return false;
+		}
+
+		static unsigned FirstBlips(int index)
+		{
+			static int blips[1024];
+			const int count = worldGetAllBlips(blips, _countof(blips));
+			if (count <= 0 || count > int(_countof(blips))) return 0;
+			const Blip main = RADAR::GET_MAIN_PLAYER_BLIP_ID();
+			const auto &starts = trails[index][0];
+			unsigned result = 0;
+			for (int i = 0; i < count; ++i)
+			{
+				const Blip b = blips[i];
+				if (!b || b == main || !RADAR::DOES_BLIP_EXIST(b)) continue;
+				const Vector3 p = RADAR::GET_BLIP_COORDS(b);
+				for (int j = 0; j < int(_countof(starts)); ++j)
+				{
+					const auto &clue = starts[j];
+					if (!clue.x && !clue.y) break;
+					const float dx = p.x - clue.x, dy = p.y - clue.y, dz = p.z - clue.z;
+					if (!(dx * dx + dy * dy < 0.05f * 0.05f && (p.z == 0.0f || dz * dz < 2.5f * 2.5f))) continue;
+					if (!Owned(b) && !invoke<BOOL>(0xE9F676788F8D5E1Eull, b)) result |= 1u << j;
+					break;
+				}
+			}
+			return result;
+		}
+
+		static bool FirstClue(int index, const Vector3 &player, Vector3 &point)
+		{
+			const auto &site = hunts[index];
+			const unsigned blips = FirstBlips(index);
+			const auto &starts = trails[index][0];
+			int best = 0;
+			float distance = 0.0f;
+			for (int j = 0; j < int(_countof(starts)); ++j)
+			{
+				const auto &clue = starts[j];
+				if (!clue.x && !clue.y) break;
+				Vector3 p = { clue.x, clue.y, clue.z };
+				int rank = (blips & (1u << j)) ? 1 : 0;
+				const float dx = player.x - p.x, dy = player.y - p.y;
+				if (rank || dx * dx + dy * dy <= 56.0f * 56.0f)
+				{
+					constexpr float radius = 6.0f;
+					const Object object = OBJECT::GET_CLOSEST_OBJECT_OF_TYPE(p.x, p.y, p.z, radius, site.firstObject, FALSE, FALSE, FALSE);
+					if (object && ENTITY::DOES_ENTITY_EXIST(object) && ENTITY::GET_ENTITY_MODEL(object) == site.firstObject)
+					{
+						const Vector3 actual = ENTITY::GET_ENTITY_COORDS(object, TRUE, TRUE);
+						const float x = actual.x - p.x, y = actual.y - p.y, z = actual.z - p.z;
+						if (x * x + y * y + z * z <= radius * radius)
+						{
+							p = actual;
+							if (PLAYER::_0x0E6846476906C9DD(PLAYER::PLAYER_ID(), object)) rank = 2;
+						}
+					}
+				}
+				if (!rank) continue;
+				const float x = player.x - p.x, y = player.y - p.y, z = player.z - p.z;
+				const float d = x * x + y * y + z * z;
+				if (rank > best || (rank == best && d < distance))
+				{
+					best = rank;
+					distance = d;
+					point = p;
+				}
+			}
+			return best != 0;
+		}
+
+		static bool ValidPoint(const Hunt &site, int id)
+		{
+			if (!id || !invoke<BOOL>(0x841475AC96E794D1ull, id) ||
+				invoke<Hash>(0xA92450B5AE687AAFull, id) != site.scenario) return false;
+			const auto p = invoke<Vector3>(0xA8452DD321607029ull, id, TRUE);
+			const float x = p.x - site.center.x, y = p.y - site.center.y, z = p.z - site.center.z;
+			return x * x + y * y <= 1.0f && z * z <= 2.5f * 2.5f;
+		}
+
+		static int Scenario(const Hunt &site)
+		{
+			const auto &c = site.center;
+			int id = invoke<int>(0xF533D68FF970D190ull, c.x, c.y, c.z, site.scenario, 1.0f, 0, FALSE);
+			if (ValidPoint(site, id)) return id;
+			id = invoke<int>(0xF533D68FF970D190ull, c.x, c.y, c.z, site.scenario, 4.0f, 1, FALSE);
+			return ValidPoint(site, id) ? id : 0;
+		}
+
+		static void Release(int index)
+		{
+			auto &id = huntVisits[index].held;
+			if (!id) return;
+			if (ValidPoint(hunts[index], id) && !invoke<BOOL>(0x0CC36D4156006509ull, id))
+				invoke<Void>(0xEEE4829304F93EEEull, id, TRUE);
+			id = 0;
+		}
+
+		static void Hold(int index)
+		{
+			const auto &site = hunts[index];
+			auto &id = huntVisits[index].held;
+			if (!ValidPoint(site, id))
+			{
+				id = Scenario(site);
+				if (id && !invoke<BOOL>(0x0CC36D4156006509ull, id)) id = 0;
+			}
+			if (id && invoke<BOOL>(0x0CC36D4156006509ull, id))
+				invoke<Void>(0xEEE4829304F93EEEull, id, FALSE);
+		}
+
+		static bool FreeToHunt(Ped player)
+		{
+			uint32_t law = 0, mission = 0;
+			return !GAMEPLAY::GET_MISSION_FLAG() && !PED::IS_PED_IN_COMBAT(player, 0) &&
+				!PLAYER::GET_PLAYER_WANTED_LEVEL(PLAYER::PLAYER_ID()) &&
+				RdG(1935630, law) && !(law & (4096u | 131072u)) && RdG(1898164 + 163, mission) && !mission;
+		}
+
+		static void RestartHunt(const Hunt &site)
+		{
+			for (const auto &other : hunts)
+				if (SCRIPT::_GET_NUMBER_OF_INSTANCES_OF_SCRIPT_WITH_NAME_HASH(Joaat(other.script)) > 0) return;
+			const int id = Scenario(site);
+			if (id && invoke<BOOL>(0x0CC36D4156006509ull, id))
+				invoke<Void>(0x5A40040BB5AE3EA2ull, id);
+		}
+
+		static Vector3 RoutePoint(int index)
+		{
+			const int next = huntVisits[index].next;
+			const auto &p = trails[index][0][next < 0 ? hunts[index].start : next];
+			return {p.x, p.y, p.z};
+		}
+
+		static bool Visit(int index, Ped player, const Vector3 &pos)
+		{
+			constexpr uint32_t waitMs = 5000u;
+			auto &visit = huntVisits[index];
+			const auto &starts = trails[index][0];
+			int here = -1, nearest = -1;
+			float distance = 0.0f;
+			for (int i = 0; i < int(_countof(starts)); ++i)
+			{
+				const auto &p = starts[i];
+				if (!p.x && !p.y) break;
+				if (visit.tried & (1u << i)) continue;
+				const float dx = pos.x - p.x, dy = pos.y - p.y, dz = pos.z - p.z;
+				const float d = dx * dx + dy * dy;
+				if (d + dz * dz <= 6.0f * 6.0f) here = i;
+				else if (nearest < 0 || d < distance) { nearest = i; distance = d; }
+			}
+			if (here >= 0 || (nearest >= 0 && distance < 42.0f * 42.0f)) watch = index;
+			if (here < 0 || UI::IS_PAUSE_MENU_ACTIVE() || !PLAYER::IS_PLAYER_CONTROL_ON(PLAYER::PLAYER_ID()) ||
+				PED::IS_PED_IN_ANY_VEHICLE(player, FALSE) || (nearest >= 0 && PED::IS_PED_ON_MOUNT(player)) ||
+				!FreeToHunt(player))
+			{
+				visit.CancelWait();
+				return false;
+			}
+			const uint32_t now = uint32_t(GAMEPLAY::GET_GAME_TIMER());
+			const bool arrived = visit.waiting != here;
+			if (!arrived && now - visit.previous <= 1500u) visit.elapsed += now - visit.previous;
+			else visit.elapsed = 0;
+			visit.previous = now;
+			visit.waiting = here;
+			if (nearest < 0)
+			{
+				if (!arrived && visit.elapsed < waitMs) return false;
+				visit.elapsed = 0;
+				visit.launch = true;
+				return true;
+			}
+			if (visit.elapsed < waitMs) return false;
+			visit.tried |= 1u << here;
+			visit.next = nearest;
+			visit.CancelWait();
+			return true;
+		}
+
+		static bool Region(MarkerEntry &m, Ped player, const Vector3 &pos, Vector3 &point)
+		{
+			const int index = m.legend;
+			const auto &site = hunts[index];
+			auto &visit = huntVisits[index];
+			const Hash script = Joaat(site.script);
+			const bool running = SCRIPT::_GET_NUMBER_OF_INSTANCES_OF_SCRIPT_WITH_NAME_HASH(script) > 0;
+			if (!running) m.inspected = false;
+			if (m.inspected || hunt == index)
+			{
+				Release(index);
+				visit.CancelWait();
+				return false;
+			}
+			const bool single = !trails[index][0][1].x && !trails[index][0][1].y;
+			if (!running || (!single && !visit.opened)) Visit(index, player, pos);
+			else visit.CancelWait();
+			point = RoutePoint(index);
+			if (visit.launch) visit.opened = true;
+			if (!single && !visit.opened)
+			{
+				if (!running) Hold(index);
+				else if (PLAYER::IS_PLAYER_CONTROL_ON(PLAYER::PLAYER_ID()) && !UI::IS_PAUSE_MENU_ACTIVE() &&
+					FreeToHunt(player) && FirstBlips(index))
+					invoke<Void>(0x7423F7835770F619ull, script);
+				return false;
+			}
+			Release(index);
+			const bool launch = visit.launch;
+			visit.launch = false;
+			if (running) return g_markersVisible && FirstClue(index, pos, point);
+			if (launch) RestartHunt(site);
 			return false;
 		}
 
@@ -13645,47 +15610,35 @@ namespace WorldMarkers
 			!ENTITY::IS_ENTITY_DEAD(ped) && ENTITY::GET_ENTITY_MODEL(ped) == model;
 	}
 
-	static bool EscortDialoguePlaying(Ped woman)
+	static void ObserveEscort(Ped player, const Vector3 &pos)
 	{
-		if (!AUDIO::IS_ANY_SPEECH_PLAYING(woman) && !AUDIO::IS_SCRIPTED_SPEECH_PLAYING(woman)) return false;
-		switch (AUDIO::_0x4A98E228A936DBCC(woman))
-		{
-		case joaat_hash("RE_ES_EMR_V1_ACCEPTED"):
-		case joaat_hash("RE_ES_LAG_V1_ACCEPTED"):
-		case joaat_hash("RE_ES_EMR_V1_ENC_RESPONSE"):
-		case joaat_hash("RE_ES_EMR_V1_ANT_RESPONSE"):
-		case joaat_hash("RE_ES_EMR_V1_ANT_RESPONSE_2"):
-		case joaat_hash("RE_ES_EMR_V1_EM_A"):
-		case joaat_hash("RE_ES_LAG_V1_LA_A"):
-			return true;
-		}
-		static char dict[] = "SCRIPT_RE@ESCORT";
-		static char lines[][15] = {
-			"LINE_01_FEMALE", "LINE_02_FEMALE", "LINE_03_FEMALE",
-			"LINE_04_FEMALE", "LINE_05_FEMALE", "LINE_06_FEMALE"
-		};
-		for (auto &line : lines)
-			if (ENTITY::IS_ENTITY_PLAYING_ANIM(woman, dict, line, 1)) return true;
-		return false;
-	}
-
-	static void CheckEscortDialogue(ULONGLONG now, bool scanned)
-	{
-		static ULONGLONG nextCheck = 0;
 		auto &route = RoadEncounters::selected.escort;
-		if (!g_escort || !activeEscort || route.point < 0 || (!scanned && (route.found || now < nextCheck))) return;
-		nextCheck = now + 80;
-		if (!scanned && (!LiveActor(activeEscort, escortFemale) ||
-			!Running(RoadEncounters::escortId, joaat_hash("beat_escort")))) return;
-		uint32_t event, actor, choices;
-		if (scanned && ScriptValue("beat_escort", 28, event) && event == RoadEncounters::escortId &&
-			ScriptValue("beat_escort", 299, actor) && Ped(actor) == activeEscort &&
-			ScriptValue("beat_escort", 305, choices) && (choices & (1024u | 2048u)))
+		if (!activeEscort || !route.Final() || route.responded) return;
+		const auto woman = ENTITY::GET_ENTITY_COORDS(activeEscort, TRUE, TRUE);
+		if (!route.encountered)
 		{
-			route.Restart();
+			route.encountered = true;
+			route.origin = woman;
+		}
+		const Ped mount = PED::GET_MOUNT(activeEscort);
+		if (mount && mount == PED::GET_MOUNT(player))
+		{
+			route.responded = true;
 			return;
 		}
-		if (!route.found && EscortDialoguePlaying(activeEscort)) route.found = true;
+		if (RoadEncounters::Distance2(pos, woman.x, woman.y) <= 10.0f * 10.0f)
+		{
+			uint32_t event, actor, choices;
+			if (ScriptValue("beat_escort", 28, event) && event == RoadEncounters::escortId &&
+				ScriptValue("beat_escort", 299, actor) && Ped(actor) == activeEscort &&
+				ScriptValue("beat_escort", 305, choices) && (choices & (1024u | 2048u)))
+			{
+				route.responded = true;
+				return;
+			}
+		}
+		if (RoadEncounters::Distance2(woman, route.origin.x, route.origin.y) >= 15.0f * 15.0f)
+			route.Finish();
 	}
 
 	static void MatchRider(Ped ped, Hash model)
@@ -13706,7 +15659,7 @@ namespace WorldMarkers
 		}
 	}
 
-	static void FindTargets(Ped player, Ped (&animals)[horseCount + huntCount], const bool (&available)[huntCount],
+	static bool FindTargets(Ped player, Ped (&animals)[horseCount + huntCount], const bool (&available)[huntCount],
 		bool nearby, bool findRace, bool findEscort)
 	{
 		static int peds[512];
@@ -13728,7 +15681,8 @@ namespace WorldMarkers
 			for (int j = 0; g_horseSpawnpoints && j < horseCount; ++j)
 			{
 				const auto &site = horses[j];
-				if (site.model != model || animals[j] || !Wild(ped)) continue;
+				if (site.model != model || animals[j] || !Wild(ped) || !ENTITY::IS_ENTITY_VISIBLE(ped) ||
+					!PED::_0xA0BC8FAED8CFEB3C(ped)) continue;
 				const Vector3 p = ENTITY::GET_ENTITY_COORDS(ped, TRUE, TRUE);
 				const float dx = p.x - site.x, dy = p.y - site.y;
 				if (dx * dx + dy * dy > 700.0f * 700.0f) continue;
@@ -13743,13 +15697,14 @@ namespace WorldMarkers
 				if (ENTITY::IS_ENTITY_VISIBLE(ped) && Legendary(ped, j)) animals[horseCount + j] = ped;
 			}
 		}
+		return n >= 0;
 	}
 
 	static void ShowEscortNumber(const Vector3 &p, int number)
 	{
 		static constexpr Hash sprites[] = {
 			0x4AF293E6u, 0x3B48F493u, 0x0D9F9945u, 0xFFE4FDD0u, 0xD40EA624u, 0xC6408A88u,
-			0xB883EF0Fu, 0xA92CD061u, 0x9B6134CAu
+			0xB883EF0Fu, 0xA92CD061u, 0x9B6134CAu, 0xA30FDA56u, 0xB4B77DA5u
 		};
 		static_assert(_countof(sprites) == RoadEncounters::escortBeforeStart, "Escort numbers");
 		if (!g_markersVisible || number < 1 || number > RoadEncounters::escortBeforeStart) return;
@@ -13799,6 +15754,69 @@ namespace WorldMarkers
 		return count;
 	}
 
+	namespace TreasurePins
+	{
+		static bool Stage(MarkerEntry &m, Ped player, const Vector3 &pos, const TrophyProgress &trophy)
+		{
+			const int i = m.treasure;
+			Clue p{};
+			bool uncertain = false;
+			if (i == Torn)
+			{
+				uint32_t bits;
+				if (!RdG(40 + 8863 + 150, bits) || (bits & 4u) ||
+					WEAPON::HAS_PED_GOT_WEAPON(player, joaat_hash("WEAPON_REVOLVER_SCHOFIELD_GOLDEN"), FALSE, FALSE)) return false;
+				constexpr Clue halves[] = {{-2531.5f, 1174.4f, 225.9f}, {3026.4f, 1778.0f, 84.2f}};
+				if ((bits & 3u) == 3u) p = {-4389.58f, -2166.55f, 50.81f};
+				else if (bits & 1u) p = halves[1];
+				else if (bits & 2u) p = halves[0];
+				else p = RoadEncounters::Distance2(pos, halves[0].x, halves[0].y) <
+					RoadEncounters::Distance2(pos, halves[1].x, halves[1].y) ? halves[0] : halves[1];
+			}
+			else if (i == Sketch)
+			{
+				if (invoke<int>(0xF83D3DDA4D3C8169ull, joaat_hash("wilderness_chest_78")) > 0) return false;
+				p = HasItem(joaat_hash("DOCUMENT_MAP_TOWNSECRET_ASB")) ? Clue{2302.882f, 1045.564f, 115.792f} :
+					Clue{2897.75f, 1673.25f, 0.0f};
+			}
+			else
+			{
+				const auto &trail = trails[i];
+				if ((i == Morts && !DLC2::IS_DLC_PRESENT(0xD7852B73u)) ||
+					((i == Elemental || i == Landmarks) && !PcContent()) ||
+					invoke<int>(0xF83D3DDA4D3C8169ull, trail.reward) > 0) return false;
+				if ((i == Elemental && trophy.needed[CrowBeak]) || (i == Landmarks && trophy.richesShown)) return false;
+				const int step = TreasureStage(trail.maps, trail.count);
+				p = trail.points[step];
+				if (i == HighStakes && step == 0)
+				{
+					uint32_t actor;
+					if (ScriptValue("beat_treasure_hunter", 497, actor) && actor &&
+						ENTITY::DOES_ENTITY_EXIST(actor) && ENTITY::GET_ENTITY_MODEL(actor) == joaat_hash("RE_TREASUREHUNTER_MALES_01"))
+					{
+						const auto point = ENTITY::GET_ENTITY_COORDS(actor, TRUE, TRUE);
+						p = {point.x, point.y, point.z};
+					}
+					else
+					{
+						if (StoryMissionState(1835011, 16) < 5) return false;
+						uncertain = true;
+					}
+				}
+				if (m.inspected != uncertain)
+				{
+					m.inspected = uncertain;
+					m.name = Label(trail.label, trail.fallback) + (uncertain ? " (?)" : "");
+					m.currentSprite = 0;
+				}
+			}
+			m.x = p.x;
+			m.y = p.y;
+			m.z = p.z;
+			return true;
+		}
+	}
+
 	static void ReadTrophyProgress(Ped player, bool hunting, TrophyProgress &progress)
 	{
 		if (!InventoryReady(player)) return;
@@ -13807,9 +15825,8 @@ namespace WorldMarkers
 			needed[i] = !HasItem(Joaat(trophies[i].item));
 		if (needed[CrowBeak])
 		{
-			static constexpr Hash maps[] = {joaat_hash("DOCUMENT_TREASURE_MAP_13"),
-				joaat_hash("DOCUMENT_TREASURE_MAP_14"), joaat_hash("DOCUMENT_TREASURE_MAP_15")};
-			progress.trail = TreasureStage(maps, _countof(maps));
+			const auto &route = TreasurePins::trails[TreasurePins::Elemental];
+			progress.trail = TreasureStage(route.maps, route.count);
 		}
 
 		auto missing = [](int i) { return !HasItem(Joaat(trophies[i].part)); };
@@ -13846,9 +15863,8 @@ namespace WorldMarkers
 		}
 		if (needed[GoldEarring] || needed[SilverEarring] || needed[GoldBracelet] || needed[SilverBracelet])
 		{
-			static constexpr Hash maps[] = {joaat_hash("DOCUMENT_TREASURE_MAP_16"), joaat_hash("DOCUMENT_TREASURE_MAP_17"),
-				joaat_hash("DOCUMENT_TREASURE_MAP_18"), joaat_hash("DOCUMENT_TREASURE_MAP_19")};
-			progress.riches = TreasureStage(maps, _countof(maps));
+			const auto &route = TreasurePins::trails[TreasurePins::Landmarks];
+			progress.riches = TreasureStage(route.maps, route.count);
 		}
 	}
 
@@ -13928,12 +15944,9 @@ namespace WorldMarkers
 		}
 		else if (i == CrowBeak)
 		{
-			static constexpr float trail[][2] = {{-6325.941f, -3671.488f}, {-2775.088f, -3209.429f}, {-5216.411f, -3442.451f}};
-			if (progress.trail < int(_countof(trail)))
-			{
-				x = trail[progress.trail][0];
-				y = trail[progress.trail][1];
-			}
+			const Clue &p = TreasurePins::trails[TreasurePins::Elemental].points[progress.trail];
+			x = p.x;
+			y = p.y;
 		}
 		else if (i == Handcuffs && progress.cardMail)
 		{
@@ -14000,8 +16013,8 @@ namespace WorldMarkers
 			const Hash model = ENTITY::GET_ENTITY_MODEL(m.target);
 			if (m.horse >= 0 && model == horses[m.horse].model)
 			{
-				if (ENTITY::IS_ENTITY_DEAD(m.target) || !Wild(m.target)) removed[m.horse] = true;
-				else animals[m.horse] = m.target;
+				if (ENTITY::IS_ENTITY_DEAD(m.target) || !Wild(m.target)) horseVisits[m.horse].removed = true;
+				else if (ENTITY::IS_ENTITY_VISIBLE(m.target) && PED::_0xA0BC8FAED8CFEB3C(m.target)) animals[m.horse] = m.target;
 			}
 			else if (m.legend >= 0 && model == hunts[m.legend].model && !ENTITY::IS_ENTITY_DEAD(m.target) &&
 				ENTITY::IS_ENTITY_VISIBLE(m.target) && Legendary(m.target, m.legend))
@@ -14009,11 +16022,13 @@ namespace WorldMarkers
 		}
 
 		RoadEncounters::EscortSites escort;
-		const bool escortReady = g_escort && escort.Read();
+		auto &route = RoadEncounters::selected.escort;
+		if (g_escort) route.UpdateCooldown();
+		const bool escortReady = g_escort && !route.Cooling() && escort.Read();
 		const bool raceRunning = g_horseRaces && Running(RoadEncounters::raceId, joaat_hash("beat_horse_race"));
 		const bool escortRunning = g_escort && Running(RoadEncounters::escortId, joaat_hash("beat_escort"));
-		if (escortReady && !escortRunning &&
-			!(RoadEncounters::selected.escort.lastRequest && RoadEncounters::Matches(RoadEncounters::pending, RoadEncounters::escortId)))
+		if (g_escort && !escortRunning && (escortReady || (route.Cooling() && RoadEncounters::EscortTableReady())) &&
+			!RoadEncounters::Matches(RoadEncounters::pending, RoadEncounters::escortId))
 			RoadEncounters::BlockNaturalEscort();
 		else RoadEncounters::ReleaseEscortBlock();
 		if (!raceRunning || (activeRace.ped &&
@@ -14030,40 +16045,97 @@ namespace WorldMarkers
 			activeEscort = actor;
 		const bool findRace = raceRunning && !activeRace.ped;
 		const bool findEscort = escortRunning && !activeEscort;
-		if (nearby || findRace || findEscort)
+		const bool scanned = (nearby || findRace || findEscort) &&
 			FindTargets(player, animals, available, nearby, findRace, findEscort);
+		const bool checkHorses = g_horseSpawnpoints && hoseaHuntComplete && g_markersVisible &&
+			scanned && !UI::IS_PAUSE_MENU_ACTIVE() && PLAYER::IS_PLAYER_CONTROL_ON(PLAYER::PLAYER_ID());
+		const uint32_t horseTime = checkHorses ? uint32_t(GAMEPLAY::GET_GAME_TIMER()) : 0;
 		EscortAid::Bind(escortRunning);
-		const auto &route = RoadEncounters::selected.escort;
-		const int previousSite = route.point;
-		const uint32_t skipped = route.skipped;
-		RoadEncounters::Select(pos, escort, raceRunning, escortRunning,
-			activeRace.ped ? riderAtPoint[activeRace.point] : -1, activeEscort != 0);
-		if (previousSite >= 0 && (route.skipped & ~skipped & (1u << previousSite)))
-			ShowEscortNumber(escort.points[previousSite], route.MissCount());
+		if (escortRunning) ObserveEscort(player, pos);
+		const int previousSite = route.Point(), step = route.step;
+		RoadEncounters::Select(pos, escort, raceRunning, escortRunning);
+		if (previousSite >= 0 && route.step > step)
+			ShowEscortNumber(escort.points[previousSite], route.step);
 		Vector3 positions[10] = {};
 		const int clueCount = nearHunt ? ActiveClues(positions) : 0;
 		int tracking = -1;
+		uint32_t dreamsFound = 0;
+		const bool dreamsReady = g_dreamcatchers && RdG(40 + 8863 + 148, dreamsFound);
+		const bool itemsReady = (g_pamphlets || g_treasureMaps) && InventoryReady(player);
+		GangPins::Progress gangs;
+		if (g_gangs) gangs.Read();
 		for (auto &m : g_markers)
 		{
-			bool hidden = m.trophy >= 0 ? !SetTrophyTarget(m, progress, pos) : AllCollected(player, m);
-			if (m.rival >= 0 || m.escort)
-				hidden = !SetEncounterTarget(m, escort);
+			bool hidden;
+			if (m.hideout >= 0) hidden = !gangs.Hideout(m);
+			else if (m.treasure >= 0)
+			{
+				if (!itemsReady) continue;
+				hidden = !TreasurePins::Stage(m, player, pos, progress);
+			}
+			else if (m.pamphlet >= 0)
+			{
+				if (!itemsReady) continue;
+				const auto &site = pamphlets[m.pamphlet];
+				hidden = HasItem(site.item) || invoke<int>(0xF83D3DDA4D3C8169ull, site.chest) > 0;
+			}
+			else if (m.dreamcatcherBit)
+			{
+				if (!dreamsReady) continue;
+				hidden = (dreamsFound & m.dreamcatcherBit) != 0;
+			}
+			else hidden = m.trophy >= 0 ? !SetTrophyTarget(m, progress, pos) : AllCollected(player, m);
+			if (m.racePoint >= 0 || m.escort)
+				hidden = !SetEncounterTarget(m, escort, pos);
 			else if (m.horse >= 0)
 			{
 				m.target = animals[m.horse];
-				if (m.target) removed[m.horse] = false;
-				else hidden = !hoseaHuntComplete || removed[m.horse] || owned[m.horse];
+				auto &visit = horseVisits[m.horse];
+				if (m.target) visit = {};
+				else
+				{
+					const float dx = pos.x - m.x, dy = pos.y - m.y;
+					hidden = visit.Hide(dx * dx + dy * dy, horseTime, checkHorses && !owned[m.horse]) ||
+						!hoseaHuntComplete || owned[m.horse];
+				}
 			}
 			else if (m.legend >= 0)
 			{
 				m.target = animals[horseCount + m.legend];
 				hidden = !available[m.legend];
+				if (hidden || m.target)
+				{
+					m.inspected = m.target != 0;
+					HuntArea::Release(m.legend);
+					huntVisits[m.legend] = {};
+				}
 			}
 			if (hidden) Drop(m);
 			else if (m.legend >= 0 && !m.target)
 			{
-				const auto &clue = NextClue(m, pos, positions, clueCount, tracking);
-				Show(m, clue.x, clue.y, clue.z);
+				const Clue *clue = NextClue(m.legend, pos, positions, clueCount, tracking);
+				Vector3 point = HuntArea::RoutePoint(m.legend);
+				bool confirmed = clue != nullptr;
+				if (clue)
+				{
+					m.inspected = true;
+					HuntArea::Release(m.legend);
+					huntVisits[m.legend] = {};
+					point = { clue->x, clue->y, clue->z };
+				}
+				else if (nearHunt && RoadEncounters::Distance2(pos, hunts[m.legend].center.x,
+					hunts[m.legend].center.y) <= 210.0f * 210.0f)
+				{
+					confirmed = HuntArea::Region(m, player, pos, point);
+				}
+				else
+				{
+					m.inspected = false;
+					HuntArea::Release(m.legend);
+					huntVisits[m.legend].CancelWait();
+				}
+				m.sprite = confirmed ? clueSprite : legendarySprite;
+				Show(m, point.x, point.y, point.z);
 			}
 			else if (!m.target) Show(m, m.x, m.y, m.z);
 		}
@@ -14075,7 +16147,11 @@ namespace WorldMarkers
 		if (!g_markersReady || !InterlockedExchange(&pending, 0)) return;
 		g_markersVisible = !g_markersVisible;
 		HuntArea::SetHidden(g_markersVisible);
-		if (!g_markersVisible) Drop(escortNumber);
+		if (!g_markersVisible)
+		{
+			Drop(escortNumber);
+			for (auto &visit : horseVisits) visit.CancelWait();
+		}
 		for (const auto &m : g_markers)
 			if (m.blip && RADAR::DOES_BLIP_EXIST(m.blip))
 				PositionMarker(m.blip, m.lastX, m.lastY, m.lastZ);
@@ -14101,7 +16177,8 @@ namespace WorldMarkers
 		static bool session = false;
 		static uint32_t storyThread = 0;
 		if (escortNumber.blip && now >= escortNumberUntil) Drop(escortNumber);
-		if (!pending && !EscortAid::horse && (!g_markersReady || !g_markersVisible) && now < nextIdle && now < nextScan) return;
+		if (!pending && !EscortAid::horse && HuntArea::watch < 0 &&
+			(!g_markersReady || !g_markersVisible) && now < nextIdle && now < nextScan) return;
 		nextIdle = now + 400;
 		const bool online = NETWORK::NETWORK_IS_SESSION_ACTIVE() || NETWORK::NETWORK_IS_GAME_IN_PROGRESS();
 		if (online || DLC2::GET_IS_LOADING_SCREEN_ACTIVE())
@@ -14121,6 +16198,8 @@ namespace WorldMarkers
 			nextScan = now + 400;
 			return;
 		}
+		if (HuntArea::watch >= 0 && now < nextScan &&
+			HuntArea::Visit(HuntArea::watch, player, ENTITY::GET_ENTITY_COORDS(player, TRUE, TRUE))) nextScan = 0;
 		if (!g_markersReady || now >= nextScan)
 		{
 			constexpr int mainStoryScript = 23 + 1;
@@ -14156,11 +16235,10 @@ namespace WorldMarkers
 		const bool scan = now >= nextScan;
 		if (scan)
 		{
+			HuntArea::watch = -1;
 			Scan(player);
 			nextScan = now + (g_markersVisible ? 500 : 1200);
 		}
-		CheckEscortDialogue(now, scan);
-		if (activeEscort && !RoadEncounters::selected.escort.found) nextIdle = now + 80;
 		EscortAid::Tick(player);
 		if (scan || (g_markersVisible && now >= nextMove))
 		{
@@ -14173,7 +16251,7 @@ namespace WorldMarkers
 					Drop(m);
 					continue;
 				}
-				if (m.rival >= 0)
+				if (m.racePoint >= 0)
 				{
 					const Blip riderBlip = RADAR::GET_BLIP_FROM_ENTITY(m.target);
 					if (riderBlip && riderBlip != m.blip && RADAR::DOES_BLIP_EXIST(riderBlip))
@@ -14196,5 +16274,266 @@ namespace WorldMarkers
 		if (pending) ApplyToggle();
 		RamHerbs::Tick();
 		ReleaseSRWLockExclusive(&markerLock);
+	}
+}
+
+namespace Braithwaite
+{
+	static constexpr uint32_t models[] = {
+		joaat_hash("A_C_HORSE_TURKOMAN_DARKBAY"),
+		joaat_hash("A_C_HORSE_ARABIAN_BLACK"),
+		joaat_hash("A_C_HORSE_ARABIAN_WHITE")
+	};
+
+	static bool Allowed(uint32_t model)
+	{
+		for (auto id : models) if (model == id) return true;
+		return shopModels.count(model) != 0;
+	}
+
+	static unordered_set<string> saved;
+	static bool loaded = false;
+	static constexpr DWORD keySize = 8 + 8 * 9;
+	static constexpr DWORD rowSize = keySize + 11;
+	static const DWORD start = kBrandOffset + DWORD(kBrandHeader.size());
+
+	static bool Load()
+	{
+		if (loaded) return true;
+		StallFile file(StallPath(), GENERIC_READ, OPEN_EXISTING);
+		if (file.handle == INVALID_HANDLE_VALUE)
+		{
+			loaded = GetLastError() == ERROR_FILE_NOT_FOUND;
+			return loaded;
+		}
+		LARGE_INTEGER size{};
+		if (!GetFileSizeEx(file.handle, &size)) return false;
+		if (size.QuadPart >= start)
+		{
+			string data;
+			if (size.QuadPart - start > 8 * 1024 * 1024 || !file.read(kBrandOffset, DWORD(kBrandHeader.size()), data) ||
+				data != kBrandHeader || !file.read(start, DWORD(size.QuadPart - start), data)) return false;
+			for (size_t pos = 0; pos + rowSize <= data.size(); pos += rowSize)
+			{
+				string key = data.substr(pos, keySize);
+				if (data.compare(pos + key.size(), 11, " " + HorseHex(StallCRC(key)) + "\r\n") == 0)
+					saved.insert(key);
+			}
+		}
+		loaded = true;
+		return true;
+	}
+
+	static bool Remember(const string &key)
+	{
+		if (key.size() != keySize || g_donorMode || !LoadOnlineHorseMap()) return false;
+		if (g_stallGeneration < 2 && !SaveStallRecords(g_stall, true)) return false;
+		StallFile file(StallPath(), GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING);
+		LARGE_INTEGER size{};
+		if (!GetFileSizeEx(file.handle, &size) || size.QuadPart < kBrandOffset ||
+			size.QuadPart - start > 8 * 1024 * 1024 - rowSize) return false;
+		string header;
+		if (size.QuadPart < start)
+		{
+			if (!file.write(kBrandOffset, kBrandHeader)) return false;
+			size.QuadPart = start;
+		}
+		else if (!file.read(kBrandOffset, DWORD(kBrandHeader.size()), header) || header != kBrandHeader) return false;
+		const DWORD pos = start + DWORD(size.QuadPart - start) / rowSize * rowSize;
+		if (!file.write(pos, key + " " + HorseHex(StallCRC(key)) + "\r\n")) return false;
+		saved.insert(key);
+		return true;
+	}
+
+	static constexpr int configFlags[] = {174, 186, 230};
+	static constexpr int tuningFlags[] = {46, 48};
+
+	struct Horse
+	{
+		ShopHorse entity;
+		bool active;
+		bool changedConfig[_countof(configFlags)] = {};
+		bool changedTuning[_countof(tuningFlags)] = {};
+		int courageBase = -1;
+		DWORD applied = 0;
+		unsigned retries = 0;
+		HorseGuid bound{};
+	};
+
+	struct Observation
+	{
+		Ped ped = 0;
+		HorseGuid id{}, character{};
+	};
+	static array<Observation, 5> previous{};
+
+	static vector<Horse> horses;
+	static Horse *Find(Ped ped, uint32_t model)
+	{
+		for (auto &h : horses)
+			if (h.entity.ped == ped && h.entity.model == model) return &h;
+		return nullptr;
+	}
+
+	static void Track(Ped horse, uint32_t model, bool active)
+	{
+		if (Find(horse, model)) return;
+		horses.push_back({{horse, model}, active});
+		if (active) horses.back().applied = GetTickCount();
+	}
+
+	static void ObserveMission()
+	{
+		uint32_t count = 0;
+		if (!WorldMarkers::ScriptValue("grays2", 432, count) || count != _countof(models)) return;
+		for (int i = 0; i < int(count); ++i)
+		{
+			uint32_t ped = 0;
+			if (WorldMarkers::ScriptValue("grays2", 433 + i, ped) && ShopHorseExists({Ped(ped), models[i]}))
+				Track(Ped(ped), models[i], false);
+		}
+	}
+
+	static bool HasBrand(Ped horse)
+	{
+		return invoke<BOOL>(0x98082246107A6ACFull, horse, brand) != 0;
+	}
+
+	static void ObserveTemporary()
+	{
+		const Ped ped = invoke<Ped>(0xD3F7445CEA2E5035ull, PLAYER::PLAYER_ID());
+		if (!ped || !ENTITY::DOES_ENTITY_EXIST(ped) || ENTITY::IS_ENTITY_DEAD(ped)) return;
+		const uint32_t model = ENTITY::GET_ENTITY_MODEL(ped);
+		if (!Allowed(model)) return;
+		if (Horse *h = Find(ped, model)) h->active = true;
+		else if (PED::_0xA0BC8FAED8CFEB3C(ped) && HasBrand(ped)) Track(ped, model, true);
+	}
+
+	static void ObserveSlots()
+	{
+		SlotInfo slots[kSlots];
+		if (!ReadOnlineSlots(slots)) { previous = {}; return; }
+		SatchelTrimInventory inv;
+		HorseGuid ids[5] = {};
+		for (int i = 0; i < int(_countof(ids)); ++i)
+		{
+			auto &slot = slots[i];
+			if (!slot.state) continue;
+			const int donor = DonorOfPair(slot.breed, slot.model);
+			if (donor >= 0 && g_map[donor].valid && g_map[donor].ownerSlot == i)
+				slot.model = g_map[donor].realModel;
+			if (Allowed(slot.model)) ids[i] = ReadHorseGuid(i, inv);
+		}
+		const auto character = HorseCharacter(inv);
+		array<Observation, 5> current{};
+		for (int i = 0; i < 5 && character != HorseGuid{}; ++i)
+		{
+			if (ids[i] == HorseGuid{} || count(ids, ids + 5, ids[i]) != 1) continue;
+			const uint32_t model = slots[i].model;
+			const Ped ped = SlotPed(i);
+			if (!ShopHorseExists({ped, model}) || ENTITY::IS_ENTITY_DEAD(ped)) continue;
+			current[i] = {ped, ids[i], character};
+			if (previous[i].ped != ped || previous[i].id != ids[i] || previous[i].character != character) continue;
+			Horse *h = Find(ped, model);
+			if (h && h->bound == ids[i]) continue;
+			string key = HorseHex(model);
+			for (auto word : ids[i]) key += " " + HorseHex(word);
+			for (auto word : character) key += " " + HorseHex(word);
+			if (!saved.count(key))
+			{
+				if (!h && (!PED::_0xA0BC8FAED8CFEB3C(ped) || !HasBrand(ped))) continue;
+				if (h && h->bound != HorseGuid{} && count(ids, ids + 5, h->bound)) continue;
+				if (!Remember(key)) continue;
+			}
+			if (!h)
+			{
+				horses.push_back({{ped, model}, true});
+				h = &horses.back();
+			}
+			h->active = true;
+			h->bound = ids[i];
+		}
+		previous = current;
+	}
+
+	static void Maintain(Horse &h, DWORD now, bool restore)
+	{
+		const Ped ped = h.entity.ped;
+		UpdateHorseCourage(ped, h.courageBase, restore);
+		for (size_t i = 0; i < _countof(configFlags); ++i)
+		{
+			const int flag = configFlags[i];
+			if (restore ? h.changedConfig[i] : !PED::GET_PED_CONFIG_FLAG(ped, flag, TRUE))
+			{
+				PED::SET_PED_CONFIG_FLAG(ped, flag, !restore);
+				h.changedConfig[i] = !restore;
+			}
+		}
+		for (size_t i = 0; i < _countof(tuningFlags); ++i)
+		{
+			const int param = tuningFlags[i];
+			if (restore ? h.changedTuning[i] : !invoke<BOOL>(0x1C1993824A396603ull, ped, param))
+			{
+				invoke<Void>(0x9FF1E042FA597187ull, ped, param, !restore);
+				h.changedTuning[i] = !restore;
+			}
+		}
+		if (restore || !PED::_0xA0BC8FAED8CFEB3C(ped)) return;
+		if (HasBrand(ped))
+		{
+			h.retries = 0;
+			return;
+		}
+		if (h.applied && now - h.applied < (h.retries < 2 ? 1500u : 15000u)) return;
+		invoke<Void>(0x1902C4CFCC5BE57Cull, ped, brand);
+		invoke<Void>(0xCC8CA3E88256E58Full, ped, false, true, true, false, false);
+		h.applied = now;
+		++h.retries;
+	}
+
+	static void Reset()
+	{
+		previous = {};
+		horses.clear();
+		saved.clear();
+		loaded = false;
+	}
+
+	static void Tick(StableShopFrame &stable)
+	{
+		if (!enabled && horses.empty()) return;
+		if (DLC2::GET_IS_LOADING_SCREEN_ACTIVE() || NETWORK::NETWORK_IS_SESSION_ACTIVE() ||
+			NETWORK::NETWORK_IS_GAME_IN_PROGRESS())
+		{
+			if (loaded || !horses.empty()) Reset();
+			return;
+		}
+		static DWORD last = 0;
+		const DWORD now = GetTickCount();
+		if (now - last < 350) return;
+		last = now;
+		horses.erase(remove_if(horses.begin(), horses.end(), [](const Horse &h) {
+			return !ShopHorseExists(h.entity) || ENTITY::IS_ENTITY_DEAD(h.entity.ped);
+		}), horses.end());
+		if (!enabled)
+		{
+			for (auto &h : horses) if (h.active) Maintain(h, now, true);
+			Reset();
+			return;
+		}
+		if (!PLAYER::IS_PLAYER_PLAYING(PLAYER::PLAYER_ID())) return;
+		const bool mission = SCRIPT::_GET_NUMBER_OF_INSTANCES_OF_SCRIPT_WITH_NAME_HASH(joaat_hash("grays2")) == 1;
+		if (mission) ObserveMission();
+		const bool ready = Load();
+		if (g_donorMode || stable.Active())
+		{
+			previous = {};
+			for (auto &h : horses) h.applied = h.retries = 0;
+			return;
+		}
+		if (!mission) ObserveTemporary();
+		if (ready) ObserveSlots();
+		if (!mission)
+			for (auto &h : horses) if (h.active) Maintain(h, now, false);
 	}
 }
