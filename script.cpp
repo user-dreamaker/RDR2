@@ -9845,53 +9845,28 @@ void MenuController::DrawStatusText()
 }
 
 static const DWORD kClothingHashes[] = {
-//	0xDB29AF44, // Beaver Big Vallet Hat
-//	0x50BE4FDC, // Good Big Vallet Hat
+	0xA479E260, // Arthur's Gambler's Hat
 	0xD27A6462, // John's Classic Hat
 	0xD44F333A, // John's Gambler's Hat
-//	0xDB2A60BE, // Drifter Hat
-//	0x16A1F838, // Exotic Hat
-//	0x33B0719D, // Wool Frock Coat
-//	0x04CA5AA8, // Winter Shotgun Coat
-//	0x66D34751, // Montana Coat
-	0xE9F757DF, // Western Coat
-//	0xB85C9551, // Gunslinger Jacket
-//	0x336DCC4D, // Buckskin Hunting Jacket
-//	0x8E7B25F4, // Gunslinger Vest
-//	0xE38B7A07, // Thompson Vest
-//	0x9F7E2464, // Buckskin King Vest
-//	0x0845977D, // Ebony Outdoorsmen Vest
-//	0xAD09683A, // Wrangler Vest
-//	0x395C353F, // Buckskin Vest
-//	0xDCF16BF7, // Frontier Vest
-//	0x1A675DBF, // Legion Vest
+	0xB85C9551, // Gunslinger Jacket
+	0x8E7B25F4, // Gunslinger Vest
 	0x50D5054B, // Flannel Overshirt
 	0xBE183EBD, // Black Half Chaps
-	0xAFD21BBA, // Classic Roper Boots
 	0x53CE18F9, // Rambler Boots
 	0xA02BE8A3, // Plated Rambler Boots
-//	0xC589C410, // Western Snake Spurs
-//	0xCCD8FE3F, // Vaquero Rider Spurs
-//	0x13629C06, // Vaquero Deluxe Spurs
 	0x8675FB36, // Arthur's Pistol Belt
-	0x2E43D36D, // Legend Of The East Gun Belt
+//	0x2E43D36D, // Legend Of The East Gun Belt
 //	0xB7BD69B6, // Nuevo Paraiso Gun Belt
 	0x48FF3E48, // John's Pistol Belt
 	0x893C30D0, // Arthur's Holster
 	0xFFBC3D1C, // John's Holster
-	0xA9CBE70B, // Legend Of The East Holster
+//	0xA9CBE70B, // Legend Of The East Holster
 //	0xDE5D4F11, // Nuevo Paraiso Holster
-	0xEDFD6B8E, // Legend Of The East Off-Hand Holster
-	0xA5A5989A, // John's Off-Hand Holster
-	0xDC99106D, // Legend Of The East Satchel
+//	0xEDFD6B8E, // Legend Of The East Off-Hand Holster
+//	0xA5A5989A, // John's Off-Hand Holster
+//	0xDC99106D, // Legend Of The East Satchel
 	0x3EC38679, // Arthur's Satchel
 	0x7AF05834, // John's Satchel
-//	0xCE5DB540, // Bear Claw Talisman
-//	0xDB548518, // Eagle Talon Talisman
-//	0xF8C014B9, // Raven Claw Talisman
-//	0xF4FBCF50, // Boar Tusk Talisman
-//	0x8C4CF7A2, // Bison Horn Talisman
-//	0xFC449089, // Alligator Tooth Talisman
 };
 
 static bool UnlockAllOutfits()
@@ -9939,6 +9914,7 @@ static bool UnlockAllOutfits()
 		}
 	}
 	// The Legend Of The East Outfit
+/*
 	{
 		const DWORD kLegendOfTheEastOutfit = 0x7F1041CA;
 		const DWORD slotWardrobe = GAMEPLAY::GET_HASH_KEY("SLOTID_WARDROBE");
@@ -9959,6 +9935,7 @@ static bool UnlockAllOutfits()
 			}
 		}
 	}
+*/
 	ITEMS::_0x9B4E793B1CB6550A();
 	return added > 0;
 }
