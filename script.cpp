@@ -35,7 +35,7 @@ static void SniperHook_SetDisguised(bool disguised);
 void SniperHook_Shutdown();
 
 void OnlineHorses_Init();
-namespace OnlineHorsePrices { static void Update(bool active); }
+namespace HorseSalePrices { static void Update(bool active); }
 namespace MangyBackup { static void Start(HMODULE module); static void Begin(); static void Tick(); static void Restore(); }
 static bool StableShopUiActive();
 
@@ -62,6 +62,8 @@ namespace Braithwaite
 	static constexpr uint32_t brand = 0x9B9012A0u;
 	static unordered_set<uint32_t> shopModels;
 	static void Track(Ped horse, uint32_t model, bool active);
+	static bool HasBrand(Ped horse);
+	static void ApplyBrand(Ped horse);
 	static void Reset();
 	static void Tick(StableShopFrame &stable);
 }
@@ -70,12 +72,11 @@ namespace HorseFence
 {
 	static bool enabled = false;
 	static constexpr DWORD clayModel = 0xDBCB9834;
-	static unordered_map<uint32_t, vector<size_t>> specialOffers;
 	static int stableIndex = -1;
 	static void Configure();
-	static bool ClivePresent();
-	static bool CanTrade(bool braithwaite = false);
+	static bool CanTrade(bool delivering = false);
 	static int StockGender(int offer);
+	static string RegularPrice(const string &model, int price);
 	static Ped StockPed(int offer, DWORD model);
 	static void Sold(int offer, Ped ped);
 	static void Tick();
@@ -100,6 +101,7 @@ namespace BlackwaterShops
 
 namespace StableUnlocker
 {
+	static int BonusResaleCents(uint32_t item);
 	static void Tick();
 	static void Shutdown();
 }
@@ -146,7 +148,7 @@ BOOL APIENTRY DllMain(HMODULE hInstance, DWORD reason, LPVOID lpReserved)
 			Gunsmith::Shutdown();
 			Tailor::Shutdown();
 			SaddleStats::Shutdown();
-			OnlineHorsePrices::Update(false);
+			HorseSalePrices::Update(false);
 			HorseFence::Update(false);
 			StableUnlocker::Shutdown();
 			BlackwaterShops::Shutdown();
@@ -310,7 +312,9 @@ struct StableZone
 	string name;
 	bool isNpcMode;
 	DWORD modelHash;
-	string modelName;
+	string secondTitleKey;
+	bool requiresVendor = false;
+	Ped vendor = 0;
 	float x = 0, y = 0, z = 0, range = 1.0f;
 	float spawnX = 0, spawnY = 0, spawnZ = 0;
 	bool hasSpawnPos = false;
@@ -442,6 +446,7 @@ static char  g_kbBuffer[128] = {0};
 static int   g_kbLen         = 0;
 static bool  g_keyWasDown[256] = {};
 static DWORD g_kbOpenTick    = 0;
+static DWORD g_backspaceDue  = 0;
 
 static void ClearSpawnedPeds()
 {
@@ -459,28 +464,6 @@ static void ClearSpawnedPeds()
 	}
 	g_spawnedPeds.clear();
 	if (mount != 0) g_spawnedPeds.push_back({ SpawnEntry(), mount, 0, 0, 0, true, true, true, 0 });
-}
-
-static bool ClearHorsesNearPoint(float x, float y, float radius)
-{
-	Ped playerPed = PLAYER::PLAYER_PED_ID();
-	Ped mount = ENTITY::DOES_ENTITY_EXIST(playerPed) ? PED::GET_MOUNT(playerPed) : 0;
-	int arr[256];
-	int count = SafeWorldGetAllPeds(arr, 256);
-	float r2 = radius * radius;
-	for (int i = 0; i < count && i < 256; i++)
-	{
-		Ped p = (Ped)arr[i];
-		if (p == 0 || !ENTITY::DOES_ENTITY_EXIST(p) || ENTITY::IS_ENTITY_DEAD(p)) continue;
-		if (p == mount || PED::IS_PED_A_PLAYER(p)) continue;
-		if (!PED::IS_PED_HUMAN(p) && !invoke<BOOL>(0x772A1969F649E902ull, ENTITY::GET_ENTITY_MODEL(p))) continue;
-		Vector3 pos = ENTITY::GET_ENTITY_COORDS(p, TRUE, TRUE);
-		float dx = pos.x - x, dy = pos.y - y;
-		if (dx * dx + dy * dy > r2) continue;
-		ENTITY::SET_ENTITY_AS_MISSION_ENTITY(p, TRUE, TRUE);
-		ENTITY::DELETE_ENTITY(&p);
-	}
-	return true;
 }
 
 static const CoatSet *FindApocalypseHorse(Ped horse, DWORD *resolvedModel = nullptr,
@@ -725,7 +708,50 @@ static void SaveCheatLog(int phraseIndex, const string &date)
 	string iniPath = GetIniPath();
 	char key[32];
 	sprintf_s(key, "500(%d)", phraseIndex + 1);
-	WritePrivateProfileStringA("CheatLog", key, date.c_str(), iniPath.c_str());
+	WritePrivateProfileStringA("Cheat", key, date.c_str(), iniPath.c_str());
+}
+
+static bool StableVendorNearby(Ped vendor, const Vector3 &player, float *distanceSq = nullptr)
+{
+	if (!vendor || !ENTITY::DOES_ENTITY_EXIST(vendor) || ENTITY::GET_ENTITY_MODEL(vendor) != 0x8649EF17 ||
+		ENTITY::IS_ENTITY_DEAD(vendor) || PED::IS_PED_DEAD_OR_DYING(vendor, TRUE) ||
+		PED::IS_PED_FATALLY_INJURED(vendor) || !ENTITY::IS_ENTITY_VISIBLE(vendor)) return false;
+	const Vector3 p = ENTITY::GET_ENTITY_COORDS(vendor, TRUE, TRUE);
+	const float x = p.x - player.x, y = p.y - player.y, z = p.z - player.z;
+	const float d = x * x + y * y + z * z;
+	if (distanceSq) *distanceSq = d;
+	return d <= 6.66f;
+}
+
+static int NearestStaffedStable(const Vector3 &player)
+{
+	int peds[256];
+	const int count = SafeWorldGetAllPeds(peds, _countof(peds));
+	Ped vendor = 0;
+	float best = 0.0f;
+	for (int i = 0; i < count && i < int(_countof(peds)); ++i)
+	{
+		float d = 0.0f;
+		if (!StableVendorNearby(peds[i], player, &d) || (vendor && d >= best)) continue;
+		vendor = peds[i];
+		best = d;
+	}
+	if (!vendor) return -1;
+	const auto p = ENTITY::GET_ENTITY_COORDS(vendor, TRUE, TRUE);
+	int shop = -1;
+	for (int i = 0; i < int(g_stables.size()); ++i)
+	{
+		const auto &z = g_stables[i];
+		if (!z.requiresVendor) continue;
+		const float x = p.x - z.spawnX, y = p.y - z.spawnY, h = p.z - z.spawnZ;
+		const float d = x * x + y * y + h * h;
+		if (shop >= 0 && d >= best) continue;
+		shop = i;
+		best = d;
+	}
+	if (shop < 0 || g_stables[shop].horses.empty()) return -1;
+	g_stables[shop].vendor = vendor;
+	return shop;
 }
 
 static int GetStableAtPlayerPos()
@@ -734,12 +760,21 @@ static int GetStableAtPlayerPos()
 	if (!ENTITY::DOES_ENTITY_EXIST(playerPed))
 		return -1;
 	Vector3 coords = ENTITY::GET_ENTITY_COORDS(playerPed, TRUE, TRUE);
+	if (DLC2::GET_IS_LOADING_SCREEN_ACTIVE()) return -1;
+	if (g_activeStableIndex >= 0 && g_activeStableIndex < int(g_stables.size()) && g_stables[g_activeStableIndex].requiresVendor)
+		return StableVendorNearby(g_stables[g_activeStableIndex].vendor, coords) ? g_activeStableIndex : -1;
+	bool staffed = false;
 	for (int i = 0; i < (int)g_stables.size(); i++)
 	{
 		auto &z = g_stables[i];
 		if (i == HorseFence::stableIndex)
 		{
 			if (!z.horses.empty() && HorseFence::CanTrade()) return i;
+			continue;
+		}
+		if (z.requiresVendor)
+		{
+			staffed = true;
 			continue;
 		}
 		if (z.isNpcMode)
@@ -775,13 +810,8 @@ static int GetStableAtPlayerPos()
 				return i;
 		}
 	}
-	return -1;
+	return staffed ? NearestStaffedStable(coords) : -1;
 }
-
-float MenuItemTitle_lineWidth  = 0.32f;
-float MenuItemDefault_lineWidth = 0.32f;
-float MenuBase_menuTop         = 0.18f;
-float MenuBase_menuLeft        = 0.66f;
 
 static string GetIniPath()
 {
@@ -802,6 +832,39 @@ static string Trim(const string &s)
 	size_t end = s.find_last_not_of(" \t\r\n");
 	if (start == string::npos) return "";
 	return s.substr(start, end - start + 1);
+}
+
+static bool ParseStableHeader(const string &key, const string &value, StableZone &zone)
+{
+	const size_t split = key.find('|');
+	const string first = Trim(key.substr(0, split));
+	const string second = split == string::npos ? string{} : Trim(key.substr(split + 1));
+	if (first.empty() || (split != string::npos && (second.empty() || second.find('|') != string::npos))) return false;
+	stringstream fields(value);
+	string field;
+	float coords[3] = {};
+	unsigned used = 0;
+	while (getline(fields, field, ';'))
+	{
+		field = Trim(field);
+		if (field.size() < 3 || field[1] != ':') return false;
+		const int axis = toupper((unsigned char)field[0]) - 'X';
+		if (axis < 0 || axis > 2 || (used & (1u << axis))) return false;
+		const string number = Trim(field.substr(2));
+		char *end = nullptr;
+		const float coord = strtof(number.c_str(), &end);
+		if (number.empty() || *end || !std::isfinite(coord)) return false;
+		coords[axis] = coord;
+		used |= 1u << axis;
+	}
+	if (used != 7) return false;
+	zone.name = first;
+	zone.secondTitleKey = second;
+	zone.requiresVendor = zone.hasSpawnPos = true;
+	zone.spawnX = coords[0];
+	zone.spawnY = coords[1];
+	zone.spawnZ = coords[2];
+	return true;
 }
 
 static int ParseBlipSprite(const string &text, int fallback = 0)
@@ -872,7 +935,7 @@ static void LoadHorseCustomStats(const string &iniPath)
 	g_horseNamesDirty = true;
 	static char buf[16384];
 	buf[0] = 0;
-	DWORD len = GetPrivateProfileSectionA("HorseCustomStats", buf, sizeof(buf), iniPath.c_str());
+	DWORD len = GetPrivateProfileSectionA("Horse_Custom_Stats", buf, sizeof(buf), iniPath.c_str());
 	for (const char *p = buf; len && *p; p += strlen(p) + 1)
 	{
 		string line(p);
@@ -1929,7 +1992,7 @@ static void LoadConfig(bool newSession)
 		char key[32];
 		sprintf_s(key, "500(%d)", (int)i + 1);
 		char buf[32];
-		GetPrivateProfileStringA("CheatLog", key, "", buf, sizeof(buf), iniPath.c_str());
+		GetPrivateProfileStringA("Cheat", key, "", buf, sizeof(buf), iniPath.c_str());
 		if (buf[0] != '\0')
 		{
 			g_bankPhraseDates[i] = buf;
@@ -2003,7 +2066,6 @@ static void LoadConfig(bool newSession)
 
 	g_stables.clear();
 	Braithwaite::shopModels.clear();
-	HorseFence::specialOffers.clear();
 	HorseFence::stableIndex = -1;
 	g_startSpawns.clear();
 	g_markerToggle = 0;
@@ -2209,7 +2271,12 @@ static void LoadConfig(bool newSession)
 			bool hasCoordMarker = (value.find("X:") != string::npos || value.find("x:") != string::npos
 				|| value.find("Y:") != string::npos || value.find("y:") != string::npos);
 
-			if (hasCoordMarker)
+			if (hasCoordMarker && value.find('~') == string::npos &&
+				(value.size() > 1 && value[1] == ':') && count(value.begin(), value.end(), ';') == 2)
+			{
+				if (!ParseStableHeader(sectionName, value, zone)) continue;
+			}
+			else if (hasCoordMarker)
 			{
 				bool pureCoords = (value.find("X:") == 0 || value.find("x:") == 0
 					|| value.find("Y:") == 0 || value.find("y:") == 0);
@@ -2221,7 +2288,6 @@ static void LoadConfig(bool newSession)
 						zone.isNpcMode = true;
 						zone.hasZonePos = true;
 						zone.modelHash = (DWORD)strtoul(sectionName.c_str(), nullptr, 16);
-						zone.modelName = sectionName;
 						zone.range = 30.0f;
 						zone.hasSpawnPos = false;
 						stringstream ss(value);
@@ -2294,7 +2360,6 @@ static void LoadConfig(bool newSession)
 						zone.modelHash = (DWORD)strtoul(sectionName.c_str(), nullptr, 16);
 					else
 						zone.modelHash = GAMEPLAY::GET_HASH_KEY(const_cast<char *>(sectionName.c_str()));
-					zone.modelName = sectionName;
 					zone.range = 2.0f;
 					stringstream ss(value);
 					string parts[8];
@@ -2347,7 +2412,6 @@ static void LoadConfig(bool newSession)
 					zone.modelHash = (DWORD)strtoul(sectionName.c_str(), nullptr, 16);
 				else
 					zone.modelHash = GAMEPLAY::GET_HASH_KEY(const_cast<char *>(sectionName.c_str()));
-				zone.modelName = sectionName;
 				zone.range = 2.0f;
 				stringstream ss(value);
 				string parts[8];
@@ -2510,119 +2574,353 @@ struct ColorRgba
 	byte	r, g, b, a;
 };
 
+namespace F2Menu
+{
+	static constexpr float rowHeight = 0.040f, listTop = 0.221f, right = 0.947f, inset = 0.007f;
+	static constexpr ColorRgba white{255, 255, 255, 255}, ivory{227, 225, 218, 255};
+	static constexpr ColorRgba unavailable{255, 32, 27, 255}, muted{153, 150, 144, 255};
+	static constexpr ColorRgba red{198, 4, 8, 255};
+
+	struct Atlas
+	{
+		char *name;
+		bool requested = false, loaded = false;
+
+		explicit Atlas(const char *id) : name(const_cast<char *>(id)) {}
+
+		void Update(bool visible)
+		{
+			if (!visible)
+			{
+				if (requested) TEXTURE::SET_STREAMED_TEXTURE_DICT_AS_NO_LONGER_NEEDED(name);
+				requested = loaded = false;
+				return;
+			}
+			if (!requested)
+			{
+				TEXTURE::REQUEST_STREAMED_TEXTURE_DICT(name, FALSE);
+				requested = true;
+			}
+			loaded = TEXTURE::HAS_STREAMED_TEXTURE_DICT_LOADED(name) != FALSE;
+		}
+
+		void Draw(const char *sprite, float x, float y, float w, float h, ColorRgba c) const
+		{
+			GRAPHICS::DRAW_SPRITE(name, const_cast<char *>(sprite), x + w * 0.5f, y + h * 0.5f,
+				w, h, 0.0f, c.r, c.g, c.b, c.a, FALSE);
+		}
+	};
+
+	static Atlas ink("generic_textures"), frame("menu_textures");
+	static Atlas cores("rpg_menu_item_effects");
+
+	static void Brush(const char *sprite, float x, float y, float w, float h, ColorRgba c)
+	{
+		if (ink.loaded) ink.Draw(sprite, x, y, w, h, c);
+		else DrawRect(x, y, w, h, c.r, c.g, c.b, c.a);
+	}
+
+	static void Highlight(float x, float y, float w, float height = rowHeight)
+	{
+		Brush("selection_box_bg_1d", x, y, w, height, {49, 46, 45, 208});
+		if (frame.loaded)
+		{
+			constexpr float side = 0.012f, edge = 0.021f;
+			frame.Draw("crafting_highlight_l", x - side * 0.55f, y, side, height, red);
+			frame.Draw("crafting_highlight_r", x + w - side * 0.45f, y, side, height, red);
+			frame.Draw("crafting_highlight_t", x - 0.001f, y - edge * 0.25f, w + 0.002f, edge, red);
+			frame.Draw("crafting_highlight_b", x - 0.001f, y + height - edge * 0.69f, w + 0.002f, edge, red);
+		}
+		else
+		{
+			DrawRect(x, y, w, 0.003f, red.r, red.g, red.b, red.a);
+			DrawRect(x, y + height - 0.003f, w, 0.003f, red.r, red.g, red.b, red.a);
+			DrawRect(x, y, 0.002f, height, red.r, red.g, red.b, red.a);
+			DrawRect(x + w - 0.002f, y, 0.002f, height, red.r, red.g, red.b, red.a);
+		}
+	}
+
+	static void Text(float x, float y, const char *text, float scale, ColorRgba c, bool center = false)
+	{
+		UI::SET_TEXT_SCALE(0.0f, scale);
+		UI::SET_TEXT_COLOR_RGBA(c.r, c.g, c.b, c.a);
+		UI::SET_TEXT_DROPSHADOW(0, 0, 0, 0, 0);
+		UI::SET_TEXT_CENTRE(center);
+		DrawText(x, y, const_cast<char *>(text));
+		if (center) UI::SET_TEXT_CENTRE(FALSE);
+	}
+
+	static float Units(const string &s)
+	{
+		float units = 0.0f;
+		for (unsigned char ch : s)
+		{
+			if ((ch & 0xC0) == 0x80) continue;
+			if (ch >= 0xE0) units += 1.8f;
+			else if (strchr(" .,:;!|'ijlI()", ch)) units += 0.58f;
+			else if (strchr("WwMm@", ch)) units += 1.4f;
+			else units += 1.0f;
+		}
+		return units;
+	}
+
+	static float Fit(const string &label, float space, float scale)
+	{
+		return (std::min)(scale, space * 49.0f / (std::max)(1.0f, Units(label)));
+	}
+
+	static void Label(float x, float mid, const string &value, float scale, ColorRgba color,
+		bool center = false, bool title = false)
+	{
+		const float y = mid - scale * 0.049f;
+		Text(x, y, value.c_str(), scale, color, center);
+		if (title) Text(x + 0.0008f, y, value.c_str(), scale, color, center);
+	}
+
+	static void Backdrop(float x, float y, float w, float h)
+	{
+		Brush("inkroller_1a", x - 0.030f, y, w + 0.060f, h, {0, 0, 0, 245});
+		DrawRect(x - 0.006f, y + 0.022f, w + 0.012f, h - 0.044f, 2, 2, 2, 158);
+	}
+
+	static void Banner(float x, float y, float w, const string &label, bool stable)
+	{
+		constexpr float h = 0.100f;
+		if (!stable) Brush("selection_box_bg_1c", x, y, w, h, {160, 4, 8, 240});
+		if (ink.loaded) ink.Draw("menu_header_1a", x, y, w, h, white);
+		const size_t split = label.find('|');
+		if (stable && split != string::npos)
+		{
+			const string first = label.substr(0, split), second = label.substr(split + 1);
+			Label(x + w * 0.5f, y + 0.038f, first, Fit(first, w - 0.043f, 0.412f), white, true, true);
+			Label(x + w * 0.5f, y + 0.077f, second, Fit(second, w - 0.043f, 0.342f), ivory, true, true);
+			return;
+		}
+		const float scale = Fit(label, w - 0.037f, 0.64f) * (stable ? 0.78f : 1.0f);
+		Label(x + w * 0.5f, y + h * (stable ? 0.56f : 0.5f), label, scale, white, true, true);
+	}
+
+	static void Line(float x, float y, float w)
+	{
+		Brush("list_item_h_line_narrow", x, y - 0.002f, w, 0.004f, {210, 206, 202, 187});
+	}
+
+	static void Tabs(float mid, const string &caption, int page)
+	{
+		const float offset = (std::min)(0.111f, 0.020f + Units(caption) * 0.00365f);
+		Label(mid, 0.176f, caption, Fit(caption, 2 * offset - 0.031f, 0.36f), white, true, true);
+		for (int i = 0; i < 2; ++i)
+		{
+			const float sign = i ? 1.0f : -1.0f;
+			const float x = mid + sign * offset;
+			DrawRect(x - 0.009f, 0.160f, 0.018f, 0.029f, 235, 234, 229, 255);
+			Label(x, 0.1745f, i ? "E" : "Q", 0.255f, {8, 6, 5, 255}, true, true);
+			Brush("filter_dot", mid + sign * 0.0042f - 0.0024f, 0.200f, 0.0048f, 0.0077f,
+				i == page ? white : ColorRgba{103, 100, 98, 255});
+		}
+	}
+
+	struct Preview
+	{
+		int values[4] = {};
+		string handling, coat;
+	};
+
+	static Preview ReadPreview(string model);
+
+	static constexpr float priceRight = right - 0.010f;
+
+	static float PriceWidth(const string &price)
+	{
+		const size_t pos = price.find_last_of(",.");
+		return pos != string::npos && pos + 3 == price.size() ?
+			0.021f * (float(pos) + 1.5f) : 0.020f * Units(price);
+	}
+
+	static void Price(float mid, const string &price, float scale, ColorRgba color, float end = priceRight)
+	{
+		const size_t separator = price.find_last_of(",.");
+		if (separator == string::npos || separator + 3 != price.size())
+		{
+			Label(end - Units(price) * scale * 0.010f, mid, price, scale, color, true);
+			return;
+		}
+		const float digit = scale * 0.021f;
+		const float fraction = end - digit * 0.70f;
+		const float integer = end - digit * (1.50f + float(separator) * 0.5f);
+		char dollars[32] = {};
+		if (separator >= sizeof(dollars)) return;
+		memcpy(dollars, price.data(), separator);
+		Text(integer, mid - scale * 0.049f, dollars, scale, color, true);
+		Text(integer + 0.0006f, mid - scale * 0.049f, dollars, scale, color, true);
+		Text(fraction, mid - scale * 0.042f, price.c_str() + separator + 1, scale * 0.67f, color, true);
+		DrawRect(fraction - digit * 0.65f, mid + scale * 0.013f, digit * 1.3f, 0.0015f, color.r, color.g, color.b, color.a);
+	}
+
+	static void Bar(float mid, int level)
+	{
+		constexpr float step = 0.012f;
+		for (int i = 0; i < 10; ++i)
+		{
+			const int shade = i < level ? 236 : 82;
+			DrawRect(right - inset - (10 - i) * step, mid - 0.0037f, step - 0.0015f, 0.0074f,
+				shade, shade, shade, 245);
+		}
+	}
+
+	static void Core(float x, int value, const char *symbol)
+	{
+		if (!cores.loaded) return;
+		char tank[24];
+		sprintf_s(tank, "rpg_tank_%d", value);
+		cores.Draw(tank, x - 0.019f, 0.659f, 0.038f, 0.061f, white);
+		cores.Draw(symbol, x - 0.019f, 0.659f, 0.038f, 0.061f, white);
+	}
+
+	struct Layout
+	{
+		float width = 0.252f;
+		bool horses;
+		string buy, subtitle, description, speed, acceleration, handling;
+
+		explicit Layout(bool stable, bool fence = false) : horses(stable)
+		{
+			if (!horses) return;
+			buy = LocalizedMenuTitle("SHOP_BUY", "Buy");
+			subtitle = LocalizedMenuTitle("HORSE_SHOP_BUY_HORSE", "Buy Horses");
+			if (!fence) description = LocalizedMenuTitle("HORSE_SHOP_BUY_HORSE_DESC", "View the horses available for purchase.");
+			speed = LocalizedMenuTitle("HORSE_STAT_SPEED", "Speed");
+			acceleration = LocalizedMenuTitle("HORSE_STAT_ACCELERATION", "Acceleration");
+			handling = LocalizedMenuTitle("HORSE_STAT_HANDLING", "Handling");
+		}
+
+		void Include(const string &name, const string &price, bool gender = false)
+		{
+			const float needed = (Units(name) + (gender ? 9.0f : 0.0f)) * 0.0058f + Units(price) * 0.0084f + 0.028f;
+			width = (std::max)(width, (std::min)(needed, horses ? 0.31f : 0.375f));
+		}
+
+		void Row(float y, const string &name, const string &price, bool active, ColorRgba color) const
+		{
+			const float x = right - width, mid = y + rowHeight * 0.5f;
+			if (active) Highlight(x, y, width);
+			else Brush("selection_box_bg_1d", x, y + 0.0015f, width, rowHeight - 0.003f, {51, 49, 49, 167});
+			if (active) color = white;
+			const float space = width - 0.029f - float(price.size()) * 0.009f;
+			Label(x + inset, mid, name, Fit(name, space, 0.33f), color);
+			Price(mid, price, 0.425f, color);
+		}
+
+		void Details(const Preview &horse, const string &price, const string &regular) const
+		{
+			const float x = right - width + inset, mid = right - width * 0.5f;
+			if (!horse.coat.empty())
+				Label(mid, 0.638f, horse.coat, Fit(horse.coat, width - 0.025f, 0.278f), ivory, true);
+			Core(mid - 0.022f, horse.values[1], "stamina_horse");
+			Core(mid + 0.022f, horse.values[0], "health_horse");
+
+			const float room = width - 0.145f;
+			Label(x, 0.752f, speed, Fit(speed, room, 0.32f), ivory);
+			Bar(0.752f, horse.values[2]);
+			Label(x, 0.788f, acceleration, Fit(acceleration, room, 0.32f), ivory);
+			Bar(0.788f, horse.values[3]);
+			Label(x, 0.824f, handling, Fit(handling, room, 0.32f), ivory);
+			const float scale = Fit(horse.handling, 0.119f, 0.32f);
+			Label(right - inset - 0.0104f * scale * Units(horse.handling), 0.824f, horse.handling, scale, ivory, true);
+			Line(right - width, 0.852f, width);
+			constexpr float y = 0.874f, gap = 0.006f;
+			float priceScale = 0.455f, buyRoom = room;
+			if (!regular.empty())
+			{
+				const float normal = PriceWidth(regular), special = PriceWidth(price);
+				priceScale = (std::min)(priceScale, (width - 0.109f) / (normal + special));
+				const float end = priceRight - special * priceScale - gap;
+				const float start = end - normal * priceScale;
+				buyRoom = start - x - 0.010f;
+				Price(y, regular, priceScale, {123, 120, 116, 255}, end);
+				DrawRect(start, y - priceScale * 0.014f - 0.001f, end - start, 0.0023f, 169, 165, 159, 245);
+			}
+			Label(x, y, buy, Fit(buy, buyRoom, 0.34f), white, false, true);
+			Price(y, price, priceScale, white);
+			Line(right - width, 0.897f, width);
+			if (!description.empty()) Label(mid, 0.922f, description, Fit(description, width - 0.02f, 0.292f), ivory, true);
+		}
+	};
+}
+
 class MenuItemBase
 {
-	float		m_lineWidth;
-	float		m_lineHeight;
-	float		m_textLeft;
-	ColorRgba	m_colorRect;
-	ColorRgba	m_colorText;
-	ColorRgba	m_colorRectActive;
-	ColorRgba	m_colorTextActive;
-
-	MenuBase *	m_menu;
+	MenuBase *m_menu = nullptr;
 protected:
-	MenuItemBase(
-		float lineWidth, float lineHeight, float textLeft,
-		ColorRgba colorRect, ColorRgba colorText,
-		ColorRgba colorRectActive = {}, ColorRgba colorTextActive = {})
-		: m_lineWidth(lineWidth), m_lineHeight(lineHeight), m_textLeft(textLeft),
-			m_colorRect(colorRect), m_colorText(colorText),
-			m_colorRectActive(colorRectActive), m_colorTextActive(colorTextActive),
-			m_menu(nullptr)	{}
 	void WaitAndDraw(int ms);
-	void SetStatusText(std::string text, int ms = 2500);
 public:
 	virtual ~MenuItemBase() {}
+	virtual void OnDraw(float lineTop, bool active) = 0;
+	virtual void OnSelect() = 0;
+	virtual bool IsSelectable() = 0;
 
-	virtual void OnDraw(float lineTop, float lineLeft, bool active);
-	virtual	void OnSelect() {}
-	virtual bool IsSelectable() { return true; }
-	virtual	std::string GetCaption() { return ""; }
-
-	float GetLineWidth()  { return m_lineWidth;  }
-	float GetLineHeight() { return m_lineHeight; }
-
-	ColorRgba GetColorRect() { return m_colorRect; }
-	ColorRgba GetColorText() { return m_colorText; }
-
-	ColorRgba GetColorRectActive() { return m_colorRectActive; }
-	ColorRgba GetColorTextActive() { return m_colorTextActive; }
-
-	void SetMenu(MenuBase *menu) { m_menu = menu; };
-	MenuBase *GetMenu() { return m_menu; };
+	void SetMenu(MenuBase *menu) { m_menu = menu; }
+	MenuBase *GetMenu() { return m_menu; }
 };
 
-const float
-	MenuItemTitle_lineHeight = 0.06f,
-	MenuItemTitle_textLeft	 = 0.01f;
+static constexpr int MenuBase_linesPerScreen = 10;
 
-const ColorRgba
-	MenuItemTitle_colorRect { 0, 0, 0, 255 },
-	MenuItemTitle_colorText { 255, 255, 255, 255 };
+static wstring HorseFenceSortName(const string &name);
 
-class MenuItemTitle : public MenuItemBase
+static string MenuHeading(const string &title)
 {
-	std::string		m_caption;
-public:
-	MenuItemTitle(std::string caption)
-		: MenuItemBase(
-				MenuItemTitle_lineWidth, MenuItemTitle_lineHeight, MenuItemTitle_textLeft,
-				MenuItemTitle_colorRect, MenuItemTitle_colorText
-		  ),
-		  m_caption(caption) {}
-	virtual	std::string GetCaption() { return m_caption; }
-};
-
-const float
-	MenuItemDefault_lineHeight	= 0.05f,
-	MenuItemDefault_textLeft	= 0.01f;
-
-const ColorRgba
-	MenuItemDefault_colorRect			{ 60, 60, 60, 180 },
-	MenuItemDefault_colorText			{ 255, 255, 255, 150 },
-	MenuItemDefault_colorRectActive		{ 140, 140, 140, 220 },
-	MenuItemDefault_colorTextActive		{ 0, 0, 0, 200 };
-
-class MenuItemDefault : public MenuItemBase
-{
-	std::string		m_caption;
-public:
-	MenuItemDefault(std::string caption)
-		: MenuItemBase(
-			MenuItemDefault_lineWidth, MenuItemDefault_lineHeight, MenuItemDefault_textLeft,
-			MenuItemDefault_colorRect, MenuItemDefault_colorText, MenuItemDefault_colorRectActive, MenuItemDefault_colorTextActive
-		  ),
-		  m_caption(caption) {}
-	virtual	std::string GetCaption() { return m_caption; }
-};
-
-const int
-	MenuBase_linesPerScreen = 10;
-
-const float MenuBase_lineOverlap = 1.0f / 40.0f;
+	wstring upper = HorseFenceSortName(title);
+	if (upper.empty()) return title;
+	CharUpperBuffW(&upper[0], DWORD(upper.size()));
+	const int length = WideCharToMultiByte(CP_UTF8, 0, upper.data(), int(upper.size()), nullptr, 0, nullptr, nullptr);
+	if (length <= 0) return title;
+	string result(length, '\0');
+	WideCharToMultiByte(CP_UTF8, 0, upper.data(), int(upper.size()), &result[0], length, nullptr, nullptr);
+	return result;
+}
 
 class MenuBase
 {
-	MenuItemTitle *				m_itemTitle;
-	std::vector<MenuItemBase *>	m_items;
-
-	int m_activeItemIndex = 0;
+	struct Page
+	{
+		vector<MenuItemBase *> items;
+		int selected = 0, first = 0;
+	};
+	Page m_pages[2];
+	int m_tab = 0;
+	string m_title, m_braithwaiteTab, m_cash;
 	bool m_waitForSelectRelease = false;
+	bool m_tabDown = false;
+	MenuController *m_controller = nullptr;
 	void MoveSelection(int direction);
-
-	MenuController *			m_controller;
 public:
-	MenuBase(MenuItemTitle *itemTitle)
-		: m_itemTitle(itemTitle),
-		  m_controller(nullptr) {}
+	F2Menu::Layout layout;
+	bool IsFence() const { return !m_braithwaiteTab.empty(); }
+
+	explicit MenuBase(const string &title, bool fence = false, bool stable = false)
+		: m_title(title), m_cash(LocalizedMenuTitle("CURRENCY_CASH", "Cash")), layout(stable || fence, fence)
+	{
+		if (m_title.size() > 1 && m_title.front() == '"' && m_title.back() == '"')
+			m_title = m_title.substr(1, m_title.size() - 2);
+		if (layout.horses) m_title = MenuHeading(m_title);
+		if (fence)
+		{
+			m_braithwaiteTab = layout.subtitle + " - " + LocalizedMenuTitle("SPEAKER_BART_BW", "Braithwaite");
+			m_tabDown = IsKeyDown('Q') || IsKeyDown('E');
+		}
+	}
 	~MenuBase()
 	{
-		delete m_itemTitle;
-		for (auto *item : m_items)
-			delete item;
+		for (auto &page : m_pages)
+			for (auto *item : page.items) delete item;
 	}
-	void AddItem(MenuItemBase *item) { item->SetMenu(this); m_items.push_back(item); }
+	void AddItem(MenuItemBase *item, bool special = false)
+	{
+		item->SetMenu(this);
+		m_pages[special ? 1 : 0].items.push_back(item);
+	}
+	bool HasTabs() const { return IsFence() && !m_pages[1].items.empty(); }
+	bool SwitchTab();
 	void OnDraw();
 	int OnInput();
 	void SetController(MenuController *controller) { m_controller = controller; }
@@ -2666,30 +2964,35 @@ class MenuController
 
 	DWORD	m_inputTurnOnTime;
 
-	std::string	m_statusText;
-	DWORD	m_statusTextMaxTicks;
 
 	void InputWait(int ms)		{	m_inputTurnOnTime = GetTickCount() + ms; }
 	bool InputIsOnWait()		{	return m_inputTurnOnTime > GetTickCount(); }
 	MenuBase *GetActiveMenu()	{	return m_menuStack.size() ? m_menuStack[m_menuStack.size() - 1] : nullptr; }
-	void DrawStatusText();
 	void OnDraw()
 	{
-		if (auto menu = GetActiveMenu())
-			menu->OnDraw();
-		DrawStatusText();
+		auto menu = GetActiveMenu();
+		const bool visible = menu || g_bankState == GB_KEYBOARD || g_outfitState == OUTFITS_KEYBOARD;
+		F2Menu::ink.Update(visible);
+		F2Menu::frame.Update(visible);
+		const bool horses = menu && menu->layout.horses;
+		F2Menu::cores.Update(horses);
+		if (menu) menu->OnDraw();
 	}
 	void OnInput()
 	{
-		if (InputIsOnWait())
+		auto menu = GetActiveMenu();
+		if (!menu) return;
+		if (menu->SwitchTab())
+		{
+			InputWait(100);
 			return;
-		if (auto menu = GetActiveMenu())
-			if (int waitTime = menu->OnInput())
-				InputWait(waitTime);
+		}
+		if (InputIsOnWait()) return;
+		if (int waitTime = menu->OnInput()) InputWait(waitTime);
 	}
 public:
 	MenuController()
-		: m_inputTurnOnTime(0), m_statusTextMaxTicks(0) {}
+		: m_inputTurnOnTime(0) {}
 	~MenuController()
 	{
 		for (auto *menu : m_menuList)
@@ -2703,7 +3006,6 @@ public:
 		m_menuStack.pop_back();
 		if (m_menuStack.empty()) { g_activeStableIndex = -1; g_activeTonicNpc = -1; }
 	}
-	void SetStatusText(std::string text, int ms) { m_statusText = text, m_statusTextMaxTicks = GetTickCount() + ms; }
 	bool IsMenuRegistered(MenuBase *menu)
 	{
 		for (size_t i = 0; i < m_menuList.size(); i++)
@@ -2715,6 +3017,11 @@ public:
 	{
 		if (!IsMenuRegistered(menu))
 		{
+			if (m_menuStack.empty())
+			{
+				for (auto *previous : m_menuList) delete previous;
+				m_menuList.clear();
+			}
 			menu->SetController(this);
 			m_menuList.push_back(menu);
 		}
@@ -2726,44 +3033,30 @@ public:
 	}
 };
 
-static void FadeAndSpawn(const function<void()> &spawnFunc, const function<void()> &onReveal)
+static void FadeAndSpawn(const function<bool(bool)> &prepare, const function<void()> &onReveal)
 {
-	DWORD start = GetTickCount();
-	const int fadeInMs = 1500;
-	const int holdMs = 2000;
-	const int fadeOutMs = 1500;
-	bool spawned = false;
-	bool revealed = false;
-
-	while (true)
+	const DWORD start = GetTickCount();
+	constexpr DWORD fade = 1500, hold = 2000, timeout = 7500;
+	DWORD next = fade, reveal = 0;
+	bool done = false;
+	for (;;)
 	{
-		DWORD elapsed = GetTickCount() - start;
-		if (elapsed >= (DWORD)(fadeInMs + holdMs + fadeOutMs)) break;
-
-		int alpha;
-		if (elapsed < (DWORD)fadeInMs)
-			alpha = (int)(255.0f * elapsed / fadeInMs);
-		else if (elapsed < (DWORD)(fadeInMs + holdMs))
-			alpha = 255;
-		else
+		const DWORD elapsed = GetTickCount() - start;
+		if (reveal && elapsed - reveal >= fade) break;
+		CONTROLS::DISABLE_ALL_CONTROL_ACTIONS(0);
+		if (!done && elapsed >= next)
 		{
-			float t = (float)(elapsed - fadeInMs - holdMs) / fadeOutMs;
-			alpha = (int)(255.0f * (1.0f - t));
+			done = prepare(elapsed >= fade + hold);
+			next = elapsed + 80;
 		}
-		if (alpha < 0) alpha = 0;
-		if (alpha > 255) alpha = 255;
-
-		if (!spawned && elapsed >= (DWORD)fadeInMs)
+		if (!reveal && ((done && elapsed >= fade + hold) || elapsed >= timeout))
 		{
-			spawned = true;
-			spawnFunc();
-		}
-
-		if (!revealed && elapsed >= (DWORD)(fadeInMs + holdMs))
-		{
-			revealed = true;
+			reveal = elapsed;
+			done = true;
 			onReveal();
 		}
+		const int alpha = elapsed < fade ? int(255 * elapsed / fade) :
+			reveal ? 255 - int(255 * (elapsed - reveal) / fade) : 255;
 		DrawRect(0.0f, 0.0f, 1.0f, 1.0f, 0, 0, 0, alpha);
 		WAIT(0);
 	}
@@ -2786,44 +3079,6 @@ static bool ShopTakePayment(int price)
 	if (price < 0 || before < price) return false;
 	return invoke<BOOL>(0x466BC8769CF26A7Aull, price) != FALSE || ShopCashBalance() == before - price;
 }
-
-class MenuItemHorseRustlerTitle : public MenuItemTitle
-{
-public:
-	MenuItemHorseRustlerTitle(string title) : MenuItemTitle(title) {}
-
-	virtual void OnDraw(float lineTop, float lineLeft, bool active)
-	{
-		float lw = GetLineWidth();
-		float lh = GetLineHeight();
-		ColorRgba rectColor = GetColorRect();
-		DrawRect(lineLeft, lineTop, lw, lh, rectColor.r, rectColor.g, rectColor.b, rectColor.a);
-
-		ColorRgba textColor = GetColorText();
-
-		UI::SET_TEXT_SCALE(0.0, 0.30f);
-		UI::SET_TEXT_COLOR_RGBA(textColor.r, textColor.g, textColor.b, textColor.a);
-		UI::SET_TEXT_DROPSHADOW(0, 0, 0, 0, 0);
-		UI::SET_TEXT_CENTRE(0);
-		DrawText(lineLeft + 0.015f, lineTop + lh / 4.5f, const_cast<char *>(GetCaption().c_str()));
-
-		char cashBuf[48];
-		{
-			const int cash = ShopCashBalance();
-			if (cash < 0)
-				sprintf_s(cashBuf, "--");
-			else if (cash > 999999999)
-				sprintf_s(cashBuf, "$9999999,99+");
-			else
-				sprintf_s(cashBuf, "$%d,%02d", cash / 100, cash % 100);
-		}
-		UI::SET_TEXT_SCALE(0.0, 0.30f);
-		UI::SET_TEXT_COLOR_RGBA(textColor.r, textColor.g, textColor.b, textColor.a);
-		UI::SET_TEXT_DROPSHADOW(0, 0, 0, 0, 0);
-		UI::SET_TEXT_CENTRE(0);
-		DrawText(lineLeft + lw - strlen(cashBuf) * 0.005f - 0.015f, lineTop + lh / 4.5f, cashBuf);
-	}
-};
 
 struct ShopHorse
 {
@@ -2907,31 +3162,58 @@ static bool ShopHorseDelivered(const ShopHorse &horse, const Vector3 &spot)
 	return dx * dx + dy * dy <= 36.0f && dz * dz <= 9.0f;
 }
 
-class MenuItemHorseSpawn : public MenuItemDefault
+static Vector3 ShopDropPoint(const StableZone &zone, Ped player)
+{
+	Vector3 p = zone.hasSpawnPos ? Vector3{zone.spawnX, zone.spawnY, zone.spawnZ} :
+		ENTITY::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(player, 0.0f, 3.0f, -0.3f);
+	float ground = 0;
+	if (GAMEPLAY::GET_GROUND_Z_FOR_3D_COORD(p.x, p.y, p.z + 4.0f, &ground, FALSE) &&
+		std::fabs(ground - p.z) <= 4.0f) p.z = ground;
+	return p;
+}
+
+static bool ShopDropOccupied(const Vector3 &point, Ped delivery = 0)
+{
+	constexpr float radius = 2.0f;
+	auto atPoint = [&](Ped ped) {
+		if (!ped || ped == delivery || !ENTITY::DOES_ENTITY_EXIST(ped)) return false;
+		const auto pos = ENTITY::GET_ENTITY_COORDS(ped, TRUE, TRUE);
+		const float x = pos.x - point.x, y = pos.y - point.y;
+		return x * x + y * y <= radius * radius && std::fabs(pos.z - point.z) <= 2.5f;
+	};
+	for (const auto &horse : g_shopHorses)
+		if (ShopHorseExists(horse) && atPoint(horse.ped)) return true;
+	if (!delivery && PED::IS_ANY_PED_NEAR_POINT(point.x, point.y, point.z + 0.8f, radius)) return true;
+
+	int peds[256];
+	const int count = SafeWorldGetAllPeds(peds, _countof(peds));
+	for (int i = 0; i < count && i < int(_countof(peds)); ++i)
+		if (atPoint(peds[i])) return true;
+	return false;
+}
+
+class MenuItemHorseSpawn : public MenuItemBase
 {
 	string m_model;
 	int m_price;
 	string m_displayName;
-	string m_priceDisplay;
-	float m_spawnX, m_spawnY, m_spawnZ;
-	bool m_hasSpawnPos;
+	string m_priceDisplay, m_regularPrice;
 	int m_gender;
 	bool m_braithwaite;
 	int m_offer;
 	int m_shownGender = -1;
 	string m_stockLabel;
+	F2Menu::Preview m_preview;
 
 	bool IsSelectable() override
 	{
-		if (m_offer >= 0) return HorseFence::StockGender(m_offer) >= 0;
-		return !m_braithwaite || g_activeStableIndex < 0 || g_activeStableIndex != HorseFence::stableIndex ||
-			HorseFence::ClivePresent();
+		return m_offer < 0 || HorseFence::StockGender(m_offer) >= 0;
 	}
 
-	void OnDraw(float lineTop, float lineLeft, bool active) override
+	void OnDraw(float lineTop, bool active) override
 	{
 		const int gender = m_offer < 0 ? -1 : HorseFence::StockGender(m_offer);
-		const bool available = m_offer < 0 ? IsSelectable() : gender >= 0;
+		const bool available = m_offer < 0 || gender >= 0;
 		if (gender != m_shownGender && m_gender == -2)
 		{
 			m_shownGender = gender;
@@ -2942,139 +3224,94 @@ class MenuItemHorseSpawn : public MenuItemDefault
 				if (!label.empty()) m_stockLabel = m_displayName + " (" + label + ")";
 			}
 		}
-		active = active && available;
-		ColorRgba rectColor = active ? GetColorRectActive() : GetColorRect();
-		float lw = GetLineWidth();
-		float lh = GetLineHeight();
-		DrawRect(lineLeft, lineTop, lw, lh, rectColor.r, rectColor.g, rectColor.b, rectColor.a);
-
-		ColorRgba textColor = active ? GetColorTextActive() : GetColorText();
-		if (!available) textColor = ColorRgba{255, 0, 0, 255};
-		float textY = lineTop + lh / 4.5f;
-
-		UI::SET_TEXT_SCALE(0.0, 0.28f);
-		UI::SET_TEXT_COLOR_RGBA(textColor.r, textColor.g, textColor.b, textColor.a);
-		UI::SET_TEXT_DROPSHADOW(0, 0, 0, 0, 0);
-		UI::SET_TEXT_CENTRE(0);
 		const string &name = m_stockLabel.empty() ? m_displayName : m_stockLabel;
-		DrawText(lineLeft + 0.015f, textY, const_cast<char *>(name.c_str()));
-
-		UI::SET_TEXT_SCALE(0.0, 0.28f);
-		UI::SET_TEXT_COLOR_RGBA(textColor.r, textColor.g, textColor.b, textColor.a);
-		UI::SET_TEXT_DROPSHADOW(0, 0, 0, 0, 0);
-		UI::SET_TEXT_CENTRE(1);
-		DrawText(lineLeft + lw - 0.025f, textY, const_cast<char *>(m_priceDisplay.c_str()));
+		auto &layout = GetMenu()->layout;
+		layout.Row(lineTop, name, m_priceDisplay, active && available, available ? F2Menu::ivory : F2Menu::unavailable);
+		if (active && available)
+		{
+			if (m_preview.handling.empty()) m_preview = F2Menu::ReadPreview(m_model);
+			layout.Details(m_preview, m_priceDisplay, m_regularPrice);
+		}
 	}
 
 	void OnSelect() override
 	{
-		if (!ShopCanAfford(m_price)) return;
-		const bool clay = g_activeStableIndex >= 0 && g_activeStableIndex == HorseFence::stableIndex;
-		if (clay && (!HorseFence::CanTrade(m_braithwaite) || PED::IS_ANY_PED_NEAR_POINT(m_spawnX, m_spawnY, m_spawnZ, 1.5f))) return;
+		const int shop = g_activeStableIndex;
+		if (shop < 0 || shop >= int(g_stables.size())) return;
+		auto &zone = g_stables[shop];
+		const bool clay = shop == HorseFence::stableIndex;
+		const Ped playerPed = PLAYER::PLAYER_PED_ID();
+		if (!ENTITY::DOES_ENTITY_EXIST(playerPed) || !ShopCanAfford(m_price)) return;
+		const auto canTrade = [&](bool delivering = false) {
+			if (clay) return HorseFence::CanTrade(delivering);
+			return !zone.requiresVendor || (ENTITY::DOES_ENTITY_EXIST(playerPed) &&
+				!DLC2::GET_IS_LOADING_SCREEN_ACTIVE() && StableVendorNearby(zone.vendor, ENTITY::GET_ENTITY_COORDS(playerPed, TRUE, TRUE)));
+		};
+		if (!canTrade() || ShopDropOccupied(ShopDropPoint(zone, playerPed))) return;
 
-		Ped playerPed = PLAYER::PLAYER_PED_ID();
-		if (!ENTITY::DOES_ENTITY_EXIST(playerPed))
+		const DWORD model = GAMEPLAY::GET_HASH_KEY(const_cast<char *>(m_model.c_str()));
+		const Ped stock = clay ? HorseFence::StockPed(m_offer, model) : 0;
+		if (clay && !stock) return;
+		if (!clay)
 		{
-			SetStatusText("Player ped not available");
-			return;
-		}
-
-		DWORD model = GAMEPLAY::GET_HASH_KEY(const_cast<char *>(m_model.c_str()));
-		const Ped stock = m_offer < 0 ? 0 : HorseFence::StockPed(m_offer, model);
-		if (m_offer >= 0 && (!clay || !stock)) return;
-		if (!STREAMING::IS_MODEL_IN_CDIMAGE(model) || !STREAMING::IS_MODEL_VALID(model))
-		{
-			SetStatusText("Invalid model: " + m_model);
-			return;
-		}
-
-		if (!stock) STREAMING::REQUEST_MODEL(model, FALSE);
-		int tries = 0;
-		while (!stock && !STREAMING::HAS_MODEL_LOADED(model))
-		{
-			WaitAndDraw(0);
-			tries++;
-			if (tries > 500)
+			if (!STREAMING::IS_MODEL_IN_CDIMAGE(model) || !STREAMING::IS_MODEL_VALID(model)) return;
+			STREAMING::REQUEST_MODEL(model, FALSE);
+			for (int n = 0; n < 500 && !STREAMING::HAS_MODEL_LOADED(model); ++n) WaitAndDraw(0);
+			if (!STREAMING::HAS_MODEL_LOADED(model) || !ShopCanAfford(m_price) || !canTrade() ||
+				ShopDropOccupied(ShopDropPoint(zone, playerPed)))
 			{
 				STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED(model);
-				SetStatusText("Model load timeout");
 				return;
 			}
 		}
 
-		Vector3 coords;
-		if (m_hasSpawnPos)
-			coords = { m_spawnX, m_spawnY, m_spawnZ };
-		else
-			coords = ENTITY::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(
-				playerPed, 0.0, 3.0, -0.3);
-
-		if (!ShopCanAfford(m_price))
-		{
-			if (!stock) STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED(model);
-			return;
-		}
+		const Vector3 coords = ShopDropPoint(zone, playerPed);
 		STREAMING::REQUEST_COLLISION_AT_COORD(coords.x, coords.y, coords.z);
 		if (auto ctrl = GetMenu()->GetController()) ctrl->PopMenu();
-
 		ShopHorse delivery = {0, model};
 		Vector3 origin = {};
-		bool paymentAttempted = false, paid = false;
-		FadeAndSpawn([&]()
-		{
-			if (!ShopCanAfford(m_price) || (clay && !HorseFence::CanTrade(m_braithwaite))) return;
-			float groundZ = 0.0f;
-			if (GAMEPLAY::GET_GROUND_Z_FOR_3D_COORD(coords.x, coords.y, coords.z + 1.0f, &groundZ, TRUE))
-				coords.z = groundZ;
-			if (clay && PED::IS_ANY_PED_NEAR_POINT(coords.x, coords.y, coords.z, 1.5f)) return;
-			if (stock)
+		bool paid = false;
+		auto prepare = [&](bool canReveal) {
+			if (!canTrade(true)) return true;
+			if (delivery.ped) return canReveal && ShopHorseDelivered(delivery, coords);
+			if (ShopDropOccupied(coords)) return true;
+			if (clay)
 			{
-				if (HorseFence::StockPed(m_offer, model) != stock) return;
+				if (HorseFence::StockPed(m_offer, model) != stock) return true;
 				origin = ENTITY::GET_ENTITY_COORDS(stock, TRUE, TRUE);
 				delivery.ped = stock;
 				AI::CLEAR_PED_TASKS(stock, TRUE, FALSE);
 				ENTITY::SET_ENTITY_COORDS(stock, coords.x, coords.y, coords.z, FALSE, FALSE, FALSE, FALSE);
-				ENTITY::_0x9587913B9E772D29(stock, TRUE);
-				AI::TASK_STAND_STILL(stock, 60000);
-				return;
 			}
-			if (m_hasSpawnPos && !clay)
-				ClearHorsesNearPoint(coords.x, coords.y, 2.0f);
-
-			Ped horse = PED::CREATE_PED(model, coords.x, coords.y, coords.z,
-				static_cast<float>(rand() % 360), FALSE, TRUE, FALSE, FALSE);
-			delivery.ped = horse;
-			if (horse && ENTITY::DOES_ENTITY_EXIST(horse))
+			else
 			{
+				Ped horse = PED::CREATE_PED(model, coords.x, coords.y, coords.z, float(rand() % 360), FALSE, TRUE, FALSE, FALSE);
+				if (!horse || !ENTITY::DOES_ENTITY_EXIST(horse)) return true;
+				if (ENTITY::GET_ENTITY_MODEL(horse) != model)
+				{
+					PED::DELETE_PED(&horse);
+					return true;
+				}
+				delivery.ped = horse;
 				ENTITY::SET_ENTITY_AS_MISSION_ENTITY(horse, TRUE, FALSE);
 				PED::SET_PED_VISIBLE(horse, TRUE);
 				ENTITY::SET_ENTITY_VISIBLE(horse, TRUE);
-				ENTITY::_0x9587913B9E772D29(horse, TRUE);
-				if (m_braithwaite && Braithwaite::enabled)
-					invoke<Void>(0x1902C4CFCC5BE57Cull, horse, Braithwaite::brand);
-				int genderToApply = m_gender;
-				if (genderToApply == -2)
-					genderToApply = (int)(GetTickCount64() & 1);
-				if (genderToApply >= 0)
-				{
-					invoke<Void>(0x5653AB26C82938CF, horse, 0xA28B, (float)(genderToApply == 1 ? 0.0 : 1.0));
-				}
-				invoke<Void>(0xCC8CA3E88256E58F, horse, false, true, true, false, false);
+				const int sex = m_gender == -2 ? int(GetTickCount64() & 1) : m_gender;
+				if (sex >= 0) PED::_0x5653AB26C82938CF(horse, 0xA28B, sex == 1 ? 0.0f : 1.0f);
+				PED::_0xCC8CA3E88256E58F(horse, FALSE, TRUE, TRUE, FALSE, FALSE);
 				ApplyPerfectHorseStats(horse);
-				AI::TASK_STAND_STILL(horse, 60000);
 			}
-		}, [&]()
-		{
-			if (!ShopHorseDelivered(delivery, coords) || (clay && !HorseFence::CanTrade(m_braithwaite))) return;
-			paymentAttempted = true;
-			paid = ShopTakePayment(m_price);
+			ENTITY::_0x9587913B9E772D29(delivery.ped, TRUE);
+			AI::TASK_STAND_STILL(delivery.ped, 60000);
+			return false;
+		};
+		FadeAndSpawn(prepare, [&]() {
+			if (ShopHorseDelivered(delivery, coords) && canTrade(true) && !ShopDropOccupied(coords, delivery.ped))
+				paid = ShopTakePayment(m_price);
 		});
-		if (!stock) STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED(model);
+		if (!clay) STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED(model);
 
-		const bool delivered = ShopHorseDelivered(delivery, coords);
-		if (delivered && !paymentAttempted && (!clay || HorseFence::CanTrade(m_braithwaite)))
-			paid = ShopTakePayment(m_price);
-		if (delivered && paid)
+		if (paid && ShopHorseDelivered(delivery, coords))
 		{
 			PED::_0xBCC76708E5677E1D(delivery.ped, FALSE);
 			PED::_0x931B241409216C1F(playerPed, delivery.ped, FALSE);
@@ -3083,14 +3320,18 @@ class MenuItemHorseSpawn : public MenuItemDefault
 			ShopGrantBond(delivery);
 			if (stock) ApplyPerfectHorseStats(stock);
 			g_shopHorses.push_back(delivery);
-			if (m_braithwaite && Braithwaite::enabled) Braithwaite::Track(delivery.ped, model, true);
+			if (m_braithwaite && Braithwaite::enabled)
+			{
+				if (!Braithwaite::HasBrand(delivery.ped)) Braithwaite::ApplyBrand(delivery.ped);
+				Braithwaite::Track(delivery.ped, model, true);
+			}
 			return;
 		}
-		if (paid && m_price > 0)
-			invoke<BOOL>(0xBC3422DC91667621ull, m_price, Joaat("ADD_REASON_DEFAULT"));
-		if (!ShopHorseExists(delivery) || PED::GET_MOUNT(playerPed) == delivery.ped) return;
+		if (paid && m_price > 0) invoke<BOOL>(0xBC3422DC91667621ull, m_price, Joaat("ADD_REASON_DEFAULT"));
+		if (!ShopHorseExists(delivery) || PED::GET_MOUNT(playerPed) == delivery.ped ||
+			invoke<Ped>(0xB676EFDA03DADA52ull, delivery.ped, FALSE)) return;
 		if (!stock) PED::DELETE_PED(&delivery.ped);
-		else if (!PED::IS_PED_DEAD_OR_DYING(stock, TRUE) && !invoke<Ped>(0xB676EFDA03DADA52ull, stock, FALSE))
+		else if (!PED::IS_PED_DEAD_OR_DYING(stock, TRUE))
 		{
 			AI::CLEAR_PED_TASKS(stock, TRUE, FALSE);
 			ENTITY::SET_ENTITY_COORDS(stock, origin.x, origin.y, origin.z, FALSE, FALSE, FALSE, FALSE);
@@ -3099,18 +3340,13 @@ class MenuItemHorseSpawn : public MenuItemDefault
 	}
 
 public:
-	MenuItemHorseSpawn(string caption, string model, int price,
+	MenuItemHorseSpawn(string model, int price,
 		string displayName, string priceDisplay, int gender = -1,
-		float spawnX = 0, float spawnY = 0, float spawnZ = 0, bool hasSpawnPos = false, bool braithwaite = false,
-		int offer = -1)
-		: MenuItemDefault(caption),
-			m_model(model), m_price(price), m_displayName(displayName), m_priceDisplay(priceDisplay),
-			m_spawnX(spawnX), m_spawnY(spawnY), m_spawnZ(spawnZ), m_hasSpawnPos(hasSpawnPos),
+		bool braithwaite = false,
+		int offer = -1, const string &regularPrice = {})
+		: m_model(model), m_price(price), m_displayName(displayName), m_priceDisplay(priceDisplay), m_regularPrice(regularPrice),
 			m_gender(gender), m_braithwaite(braithwaite), m_offer(offer) {}
 };
-
-static bool g_menuWidthCalculated = false;
-static void CalculateMenuWidth();
 
 enum class TonicState { Available, NoMoney, NoSpace, Unavailable };
 
@@ -3160,7 +3396,7 @@ static bool ShopGiveTonic(DWORD item, int owned, int price)
 	return false;
 }
 
-class MenuItemTonic : public MenuItemDefault
+class MenuItemTonic : public MenuItemBase
 {
 	DWORD m_itemHash;
 	int m_price;
@@ -3172,7 +3408,7 @@ class MenuItemTonic : public MenuItemDefault
 
 public:
 	explicit MenuItemTonic(const TonicEntry &item)
-		: MenuItemDefault(""), m_itemHash(item.itemHash), m_price(item.price),
+		: m_itemHash(item.itemHash), m_price(item.price),
 		  m_displayName(item.displayName), m_priceDisplay(item.priceDisplay) {}
 
 	bool IsSelectable() override
@@ -3188,31 +3424,12 @@ public:
 		return m_state == TonicState::Available;
 	}
 
-	void OnDraw(float lineTop, float lineLeft, bool active) override
+	void OnDraw(float lineTop, bool active) override
 	{
 		const bool available = IsSelectable();
-		active = active && available;
-		ColorRgba rectColor = active ? GetColorRectActive() : GetColorRect();
-		float lw = GetLineWidth();
-		float lh = GetLineHeight();
-		DrawRect(lineLeft, lineTop, lw, lh, rectColor.r, rectColor.g, rectColor.b, rectColor.a);
-
-		ColorRgba textColor = active ? GetColorTextActive() : GetColorText();
-		if (!available)
-			textColor = m_state == TonicState::NoMoney ? ColorRgba{235, 115, 110, 230} : ColorRgba{139, 139, 139, 205};
-		float textY = lineTop + lh / 4.5f;
-
-		UI::SET_TEXT_SCALE(0.0, 0.28f);
-		UI::SET_TEXT_COLOR_RGBA(textColor.r, textColor.g, textColor.b, textColor.a);
-		UI::SET_TEXT_DROPSHADOW(0, 0, 0, 0, 0);
-		UI::SET_TEXT_CENTRE(0);
-		DrawText(lineLeft + 0.015f, textY, const_cast<char *>(m_displayName.c_str()));
-
-		UI::SET_TEXT_SCALE(0.0, 0.28f);
-		UI::SET_TEXT_COLOR_RGBA(textColor.r, textColor.g, textColor.b, textColor.a);
-		UI::SET_TEXT_DROPSHADOW(0, 0, 0, 0, 0);
-		UI::SET_TEXT_CENTRE(1);
-		DrawText(lineLeft + lw - 0.025f, textY, const_cast<char *>(m_priceDisplay.c_str()));
+		const auto color = available ? F2Menu::ivory :
+			m_state == TonicState::NoMoney ? F2Menu::unavailable : F2Menu::muted;
+		GetMenu()->layout.Row(lineTop, m_displayName, m_priceDisplay, active && available, color);
 	}
 
 	void OnSelect() override
@@ -3245,16 +3462,14 @@ static string LocalizedMenuTitle(const char *labelKey, const char *fallback)
 
 static MenuBase *CreateTonicMenu(MenuController *controller)
 {
-	if (!g_menuWidthCalculated)
-		CalculateMenuWidth();
-
-	auto menu = new MenuBase(new MenuItemHorseRustlerTitle(LocalizedMenuTitle("BUY_DRINK", "Tonics")));
+	auto menu = new MenuBase(LocalizedMenuTitle("BUY_DRINK", "Tonics"));
 	controller->RegisterMenu(menu);
 
 	for (size_t i = 0; i < g_tonics.size(); i++)
 	{
 		auto &t = g_tonics[i];
 		if (!t.enabled) continue;
+		menu->layout.Include(t.displayName, t.priceDisplay);
 		menu->AddItem(new MenuItemTonic(t));
 	}
 
@@ -3275,47 +3490,13 @@ static bool IsPlayerNearTrapNpc()
 	return false;
 }
 
-static void CalculateMenuWidth()
-{
-	size_t maxNameLen = 0;
-	for (size_t s = 0; s < g_stables.size(); s++)
-	{
-		for (size_t i = 0; i < g_stables[s].horses.size(); i++)
-		{
-			size_t total = g_stables[s].horses[i].displayName.length()
-				+ g_stables[s].horses[i].priceDisplay.length()
-				+ 2;
-			if (int(s) == HorseFence::stableIndex && !g_stables[s].horses[i].braithwaite &&
-				g_stables[s].horses[i].gender == -2) total += 10;
-			if (total > maxNameLen) maxNameLen = total;
-		}
-	}
-	for (size_t i = 0; i < g_tonics.size(); i++)
-	{
-		if (!g_tonics[i].enabled) continue;
-		size_t total = g_tonics[i].displayName.length()
-			+ g_tonics[i].priceDisplay.length()
-			+ 2;
-		if (total > maxNameLen) maxNameLen = total;
-	}
-	if (maxNameLen < 20) maxNameLen = 20;
-	float width = maxNameLen * 0.0055f + 0.04f;
-	if (width < 0.22f) width = 0.22f;
-	if (width > 0.44f) width = 0.44f;
-
-	MenuItemTitle_lineWidth = width;
-	MenuItemDefault_lineWidth = width;
-	MenuBase_menuLeft = 1.0f - width - 0.02f;
-	g_menuWidthCalculated = true;
-}
-
 static string StableTitle(const string &name)
 {
 	const string key = name.size() >= 2 && name.front() == '"' && name.back() == '"'
 		? Trim(name.substr(1, name.size() - 2)) : name;
 	if (key.empty() || key.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") != string::npos)
-		return name;
-	return WorldMarkers::Label(key, name);
+		return key;
+	return WorldMarkers::Label(key, key);
 }
 
 static wstring HorseFenceSortName(const string &name)
@@ -3335,11 +3516,7 @@ static vector<size_t> HorseMenuOrder(const vector<HorseEntry> &offers, bool fenc
 	order.reserve(offers.size());
 	for (size_t i = 0; i < offers.size(); ++i)
 	{
-		if (fence && offers[i].braithwaite && offers[i].fenceBreed)
-		{
-			const auto group = HorseFence::specialOffers.find(offers[i].fenceBreed);
-			if (group != HorseFence::specialOffers.end() && group->second.front() != i) continue;
-		}
+		if (fence && offers[i].braithwaite && !HorseFence::StockPed(int(i), Joaat(offers[i].model.c_str()))) continue;
 		order.push_back(i);
 	}
 	if (!fence || order.size() < 2) return order;
@@ -3360,27 +3537,41 @@ static vector<size_t> HorseMenuOrder(const vector<HorseEntry> &offers, bool fenc
 	return order;
 }
 
-static MenuBase *CreateHorseMenu(MenuController *controller, int stableIdx)
+static void TryOpenHorseMenu(MenuController *controller, int stableIdx)
 {
-	if (stableIdx < 0 || stableIdx >= (int)g_stables.size())
-		stableIdx = 0;
+	if (stableIdx < 0 || stableIdx >= int(g_stables.size())) return;
+	const auto &stable = g_stables[stableIdx];
+	const Ped player = PLAYER::PLAYER_PED_ID();
+	if (!ENTITY::DOES_ENTITY_EXIST(player) || ShopDropOccupied(ShopDropPoint(stable, player))) return;
 
-	if (!g_menuWidthCalculated)
-		CalculateMenuWidth();
-
-	auto &stable = g_stables[stableIdx];
-	auto menu = new MenuBase(new MenuItemHorseRustlerTitle(StableTitle(stable.name)));
+	const bool fence = stableIdx == HorseFence::stableIndex;
+	string title = StableTitle(stable.name);
+	if (!stable.secondTitleKey.empty()) title += "|" + StableTitle(stable.secondTitleKey);
+	auto menu = new MenuBase(title, fence, true);
 	controller->RegisterMenu(menu);
 
-	for (size_t i : HorseMenuOrder(stable.horses, stableIdx == HorseFence::stableIndex))
+	for (size_t i : HorseMenuOrder(stable.horses, fence))
 	{
 		auto &h = stable.horses[i];
-		menu->AddItem(new MenuItemHorseSpawn("", h.model, h.price, h.displayName, h.priceDisplay, h.gender,
-			stable.spawnX, stable.spawnY, stable.spawnZ, stable.hasSpawnPos, h.braithwaite,
-			stableIdx == HorseFence::stableIndex && !h.braithwaite ? int(i) : -1));
+		string rowName = h.displayName;
+		const size_t coat = rowName.find(" - ");
+		if (coat != string::npos)
+		{
+			const size_t gender = rowName.find(" (", coat);
+			rowName.erase(coat, gender == string::npos ? string::npos : gender - coat);
+		}
+		if (fence && h.braithwaite && rowName.size() >= 14 && rowName.compare(rowName.size() - 14, 14, " (Braithwaite)") == 0)
+			rowName.resize(rowName.size() - 14);
+		menu->layout.Include(rowName, h.priceDisplay, fence && h.gender == -2);
+		menu->AddItem(new MenuItemHorseSpawn(h.model, h.price, rowName, h.priceDisplay, h.gender,
+			h.braithwaite,
+			fence ? int(i) : -1,
+			fence && h.braithwaite ? HorseFence::RegularPrice(h.model, h.price) : string{}), fence && h.braithwaite);
 	}
 
-	return menu;
+	g_activeStableIndex = stableIdx;
+	MenuInput::MenuInputBeep();
+	controller->PushMenu(menu);
 }
 
 namespace RamHerbs
@@ -3616,6 +3807,7 @@ static bool TryOpenPhraseKeyboard(bool &toggleHeld, DWORD &stateTick)
 	memset(g_keyWasDown, 0, sizeof(g_keyWasDown));
 	stateTick = GetTickCount();
 	g_kbOpenTick = GetTickCount();
+	g_backspaceDue = 0;
 	return true;
 }
 
@@ -3686,8 +3878,13 @@ static PhraseAction ReadPhraseKeyboard(PhraseKeyboard keyboard)
 	if (ctrl && isDown('V') && !pasteWasDown) PastePhraseText();
 	pasteWasDown = ctrl && isDown('V');
 
-	if (pressed(VK_BACK) && g_kbLen > 0)
-		g_kbBuffer[--g_kbLen] = '\0';
+	const bool firstBack = pressed(VK_BACK);
+	const DWORD now = GetTickCount();
+	if (firstBack || (g_keyWasDown[VK_BACK] && static_cast<LONG>(now - g_backspaceDue) >= 0))
+	{
+		g_backspaceDue = now + (firstBack ? 350u : 45u);
+		if (g_kbLen > 0) g_kbBuffer[--g_kbLen] = '\0';
+	}
 
 	auto typeKey = [&](int vk, char normal, char shifted)
 	{
@@ -3764,7 +3961,6 @@ void main()
 				bankProximity = {};
 				outfitProximity = {};
 
-				g_menuWidthCalculated = false;
 				g_spawnsDone = false;
 
 				bool curFreeRoam = (g_clear_All_Bounties_and_Lockdown_Areas != 0);
@@ -3909,14 +4105,9 @@ void main()
 		{
 			if (MenuInput::MenuSwitchPressed() && g_bankState != GB_PROMPT && g_outfitState != OUTFITS_PROMPT)
 			{
-				int stableIdx = GetStableAtPlayerPos();
+				const int stableIdx = GetStableAtPlayerPos();
 				if (stableIdx >= 0)
-				{
-					g_activeStableIndex = stableIdx;
-					MenuInput::MenuInputBeep();
-					auto menu = CreateHorseMenu(menuController, stableIdx);
-					menuController->PushMenu(menu);
-				}
+					TryOpenHorseMenu(menuController, stableIdx);
 				else if (TonicShopEnabled() && IsPlayerNearTrapNpc())
 				{
 					g_activeTonicNpc = 0;
@@ -3951,6 +4142,7 @@ void main()
 				{
 					if (GetAsyncKeyState(g_menuExitKeys[i]) & 0x8000)
 					{
+						CONTROLS::DISABLE_ALL_CONTROL_ACTIONS(0);
 						menuController->PopMenu();
 						g_activeStableIndex = -1;
 						g_activeTonicNpc = -1;
@@ -4222,22 +4414,62 @@ void main()
 
 static void DrawPhraseKeyboard()
 {
-	GRAPHICS::DRAW_RECT(0.5f, 0.295f, 0.40f, 0.05f, 200, 20, 20, 200, FALSE, FALSE);
-	GRAPHICS::DRAW_RECT(0.5f, 0.345f, 0.40f, 0.05f, 20, 20, 20, 200, FALSE, FALSE);
+	using namespace F2Menu;
+	static string title, confirm, cancel;
+	static int language = -1;
+	const int current = LANGUAGE::_GET_CURRENT_LANGUAGE_ID();
+	if (language != current || title.empty())
+	{
+		language = current;
+		title = MenuHeading(LocalizedMenuTitle("HONOR_EVENT_CHEAT", "Cheat"));
+		confirm = LocalizedMenuTitle("IB_CONFIRM", "Confirm");
+		cancel = LocalizedMenuTitle("IB_CANCEL", "Cancel");
+	}
 
-	UI::SET_TEXT_SCALE(0.0, 0.32f);
-	UI::SET_TEXT_COLOR_RGBA(255, 255, 255, 255);
-	UI::SET_TEXT_DROPSHADOW(0, 0, 0, 0, 0);
-	UI::SET_TEXT_CENTRE(1);
-	DrawText(0.5f, 0.29f, "ENTER CHEAT");
+	constexpr float width = 0.35f, left = (1.0f - width) * 0.5f;
+	DrawRect(0.0f, 0.0f, 1.0f, 1.0f, 0, 0, 0, 82);
+	Backdrop(left, 0.367f, width, 0.266f);
+	const float size = Fit(title, width * 0.58f, 0.50f);
+	const float rule = (width - Units(title) * size * 0.021f) * 0.5f - 0.016f;
+	Line(left, 0.430f, rule);
+	Line(1.0f - left - rule, 0.430f, rule);
+	Label(0.5f, 0.436f, title, size, white, true, true);
 
-	char kbLine[256];
-	sprintf_s(kbLine, "%s_", g_kbBuffer);
-	UI::SET_TEXT_SCALE(0.0, 0.32f);
-	UI::SET_TEXT_COLOR_RGBA(255, 255, 255, 255);
-	UI::SET_TEXT_DROPSHADOW(0, 0, 0, 0, 0);
-	UI::SET_TEXT_CENTRE(1);
-	DrawText(0.5f, 0.34f, kbLine);
+	Highlight(left, 0.469f, width, 0.061f);
+	string line = g_kbBuffer;
+	for (char &ch : line) if (ch == '\r' || ch == '\n' || ch == '\t') ch = ' ';
+	line += '|';
+	constexpr float room = width - 0.030f;
+	const float scale = (std::max)(0.30f, Fit(line, room, 0.365f));
+	if (Units(line) * scale > room * 49.0f)
+	{
+		size_t start = line.size();
+		float remaining = room * 49.0f / scale - Units("...");
+		while (start)
+		{
+			size_t prev = start - 1;
+			while (prev && (line[prev] & 0xC0) == 0x80) --prev;
+			remaining -= Units(line.substr(prev, start - prev));
+			if (remaining < 0.0f) break;
+			start = prev;
+		}
+		line = "..." + line.substr(start);
+	}
+	const float inputWidth = Units(line) * scale / 49.0f;
+	if (line.size() > 1 && (GetTickCount() - g_kbOpenTick) % 1000 >= 620)
+		line.pop_back();
+	Label(0.5f - inputWidth * 0.5f, 0.504f, line, scale, white);
+
+	auto hint = [](float x, float w, const char *key, const string &caption) {
+		DrawRect(x, 0.556f, w, 0.028f, 236, 233, 223, 255);
+		Label(x + w * 0.5f, 0.572f, key, 0.222f, {9, 8, 7, 255}, true, true);
+		Label(x + w + 0.007f, 0.573f, caption, Fit(caption, 0.104f, 0.29f), ivory);
+	};
+	const float a = (std::min)(0.104f, Units(confirm) * 0.29f / 49.0f);
+	const float b = (std::min)(0.104f, Units(cancel) * 0.29f / 49.0f);
+	const float x = 0.5f - (0.109f + a + b) * 0.5f;
+	hint(x, 0.040f, "ENTER", confirm);
+	hint(x + 0.074f + a, 0.028f, "ESC", cancel);
 }
 
 static void HudScriptMain()
@@ -7547,7 +7779,7 @@ static void LoadApocalypseHorses(const string &iniPath)
 
 	auto loadGroup = [&](ApocalypseLook look, const char *key, CoatStyle style, DWORD iris, initializer_list<string> names) {
 		char buf[4096];
-		DWORD length = GetPrivateProfileStringA("ApocalypseHorses", key, "", buf, sizeof(buf), iniPath.c_str());
+		DWORD length = GetPrivateProfileStringA("Apocalypse_Horses", key, "", buf, sizeof(buf), iniPath.c_str());
 		if (!length || length >= sizeof(buf) - 1) return;
 		ApocalypseHorseEntry entry = { look, {}, names };
 		CoatSet set = {};
@@ -8859,6 +9091,42 @@ static string MountedHorseCoat(const HorseName &horse, const string &variant)
 	return "COAT_" + coat;
 }
 
+F2Menu::Preview F2Menu::ReadPreview(string model)
+{
+	for (auto &ch : model) ch = char(toupper(static_cast<unsigned char>(ch)));
+	const auto hash = Joaat(model.c_str());
+	const auto *horse = HorseNameOf(hash);
+	Preview result;
+	if (!CustomStatsFor(model, horse ? horse->alt : string(), result.values))
+	{
+		if (const auto *st = StatsFor(model))
+		{
+			result.values[0] = st->health;
+			result.values[1] = st->stamina;
+			result.values[2] = st->speed;
+			result.values[3] = st->acc;
+		}
+		else
+		{
+			constexpr int attrs[] = {0, 1, 5, 6};
+			for (int i = 0; i < 4; ++i)
+				result.values[i] = (std::max)(1, (std::min)(10, 1 + int(ATTRIBUTE::_0x958DD43D41F89A47(hash, attrs[i]))));
+		}
+	}
+	const int agility = int(ATTRIBUTE::_0x958DD43D41F89A47(hash, 4));
+	if (agility == 7) result.handling = LocalizedMenuTitle("HORSE_HANDLING_ELITE", "Elite");
+	else if (agility == 5) result.handling = LocalizedMenuTitle("HORSE_HANDLING_RACE", "Race");
+	else if (agility == 1) result.handling = LocalizedMenuTitle("HORSE_HANDLING_HEAVY", "Heavy");
+	else result.handling = LocalizedMenuTitle("HORSE_HANDLING_STANDARD", "Standard");
+	if (horse && model.size() > 10)
+	{
+		const string variant = horse->alt.empty() ? model.substr(10) : horse->alt;
+		const string label = MountedHorseCoat(*horse, variant);
+		if (!label.empty()) result.coat = LocalizedMenuTitle(label.c_str(), "");
+	}
+	return result;
+}
+
 static void ShowMountedHorseOnReveal(DWORD now)
 {
 	static const Hash reveal = Joaat("INPUT_REVEAL_HUD");
@@ -9633,7 +9901,7 @@ void OnlineHorses_Tick(StableShopFrame &stable)
 	if (DLC2::GET_IS_LOADING_SCREEN_ACTIVE() || NETWORK::NETWORK_IS_SESSION_ACTIVE() ||
 		NETWORK::NETWORK_IS_GAME_IN_PROGRESS())
 	{
-		OnlineHorsePrices::Update(false);
+		HorseSalePrices::Update(false);
 		if (!wasLoading)
 		{
 			UpdateApocalypseMountProtection(0);
@@ -9655,8 +9923,8 @@ void OnlineHorses_Tick(StableShopFrame &stable)
 	}
 	if (wasLoading && !PLAYER::IS_PLAYER_PLAYING(PLAYER::PLAYER_ID())) return;
 	OnlineHorses_Init();
+	HorseSalePrices::Update(g_enabled || g_stableUnlocker);
 	if (!g_enabled) return;
-	OnlineHorsePrices::Update(true);
 	const bool pause = UI::IS_PAUSE_MENU_ACTIVE() != 0;
 	const DWORD now = GetTickCount();
 	uint32_t mode = UINT32_MAX;
@@ -9749,60 +10017,80 @@ void MenuItemBase::WaitAndDraw(int ms)
 	}
 }
 
-void MenuItemBase::SetStatusText(std::string text, int ms)
+bool MenuBase::SwitchTab()
 {
-	MenuController *controller;
-	if (m_menu && (controller = m_menu->GetController()))
-		controller->SetStatusText(text, ms);
-}
-
-void MenuItemBase::OnDraw(float lineTop, float lineLeft, bool active)
-{
-	ColorRgba color = active ? m_colorTextActive : m_colorText;
-	UI::SET_TEXT_SCALE(0.0, m_lineHeight * 8.0f);
-	UI::SET_TEXT_COLOR_RGBA(color.r, color.g, color.b, color.a);
-	UI::SET_TEXT_CENTRE(0);
-	UI::SET_TEXT_DROPSHADOW(0, 0, 0, 0, 0);
-	DrawText(lineLeft + m_textLeft, lineTop + m_lineHeight / 4.5f, const_cast<char *>(GetCaption().c_str()));
-	color = active ? m_colorRectActive : m_colorRect;
-	DrawRect(lineLeft, lineTop, m_lineWidth, m_lineHeight, color.r, color.g, color.b, color.a);
+	if (!HasTabs()) return false;
+	const bool q = IsKeyDown('Q'), e = IsKeyDown('E');
+	const bool change = !m_tabDown && q != e;
+	m_tabDown = q || e;
+	if (!change) return false;
+	m_tab = 1 - m_tab;
+	m_waitForSelectRelease = IsKeyDown(g_selectKey);
+	MenuInput::MenuInputBeep();
+	return true;
 }
 
 void MenuBase::MoveSelection(int direction)
 {
-	const int count = static_cast<int>(m_items.size());
-	int index = m_activeItemIndex;
+	auto &page = m_pages[m_tab];
+	const int count = static_cast<int>(page.items.size());
+	int index = page.selected;
 	for (int n = 0; n < count; ++n)
 	{
 		index = (index + direction + count) % count;
-		if (m_items[index]->IsSelectable())
+		if (page.items[index]->IsSelectable())
 		{
-			m_activeItemIndex = index;
+			page.selected = index;
 			return;
 		}
 	}
-	m_activeItemIndex = -1;
+	page.selected = -1;
 }
 
 void MenuBase::OnDraw()
 {
-	if (m_items.empty()) m_activeItemIndex = -1;
-	else if (m_activeItemIndex < 0 || !m_items[m_activeItemIndex]->IsSelectable())
+	CONTROLS::DISABLE_ALL_CONTROL_ACTIONS(0);
+	auto &page = m_pages[m_tab];
+	const int count = static_cast<int>(page.items.size());
+	if (!count) page.selected = -1;
+	else if (page.selected < 0 || !page.items[page.selected]->IsSelectable())
 	{
 		MoveSelection(1);
 		m_waitForSelectRelease = IsKeyDown(g_selectKey);
 	}
-	float lineTop = MenuBase_menuTop;
-	const float lineLeft = MenuBase_menuLeft;
-	m_itemTitle->OnDraw(lineTop, lineLeft, false);
-	lineTop += m_itemTitle->GetLineHeight();
-	const int first = m_activeItemIndex < 0 ? 0 : (m_activeItemIndex / MenuBase_linesPerScreen) * MenuBase_linesPerScreen;
-	for (int i = first; i < first + MenuBase_linesPerScreen && i < static_cast<int>(m_items.size()); ++i)
+	const int visible = (std::min)(MenuBase_linesPerScreen, count);
+	if (page.selected < page.first) page.first = (std::max)(0, page.selected);
+	else if (page.selected >= page.first + visible) page.first = page.selected - visible + 1;
+
+	const float w = layout.width, left = F2Menu::right - w, mid = left + w * 0.5f;
+	const float top = layout.horses ? F2Menu::listTop : 0.18f;
+	F2Menu::Backdrop(left, 0.026f, w, 0.95f);
+	F2Menu::Banner(left, 0.050f, w, m_title, layout.horses);
+	if (HasTabs()) F2Menu::Tabs(mid, m_tab ? m_braithwaiteTab : layout.subtitle, m_tab);
+	else if (layout.horses)
+		F2Menu::Label(mid, 0.175f, layout.subtitle, F2Menu::Fit(layout.subtitle, w - 0.02f, 0.345f), F2Menu::white, true, true);
+	else F2Menu::Line(left, top - 0.002f, w);
+	for (int i = 0; i < visible; ++i)
 	{
-		MenuItemBase *item = m_items[i];
-		item->OnDraw(lineTop, lineLeft, m_activeItemIndex == i);
-		lineTop += item->GetLineHeight() - item->GetLineHeight() * MenuBase_lineOverlap;
+		const int index = page.first + i;
+		page.items[index]->OnDraw(top + i * F2Menu::rowHeight, page.selected == index);
 	}
+	const float bottom = top + visible * F2Menu::rowHeight;
+	if (visible) F2Menu::Line(left, bottom + 0.002f, w);
+	if (count > visible && page.selected >= 0)
+		F2Menu::Label(F2Menu::right - 0.022f, bottom + 0.017f, to_string(page.selected + 1) + " / " + to_string(count), 0.24f, F2Menu::muted, true);
+	if (layout.horses && page.selected >= 0 && !IsFence()) return;
+
+	char cashBuf[48];
+	const int cash = ShopCashBalance();
+	if (cash < 0)
+		sprintf_s(cashBuf, "--");
+	else
+		sprintf_s(cashBuf, "$%d,%02d", cash / 100, cash % 100);
+	if (!layout.horses || page.selected < 0)
+		F2Menu::Brush("menu_bar", left, 0.893f, w, 0.009f, {224, 216, 206, 189});
+	F2Menu::Label(left + F2Menu::inset, 0.923f, m_cash, F2Menu::Fit(m_cash, w - 0.115f, 0.32f), F2Menu::ivory);
+	F2Menu::Price(0.923f, cashBuf, 0.32f, F2Menu::white);
 }
 
 int MenuBase::OnInput()
@@ -9815,13 +10103,14 @@ int MenuBase::OnInput()
 		if (auto controller = GetController()) controller->PopMenu();
 		return 200;
 	}
-	if (m_activeItemIndex < 0 || m_activeItemIndex >= static_cast<int>(m_items.size())) return 0;
+	auto &page = m_pages[m_tab];
+	if (page.selected < 0 || page.selected >= static_cast<int>(page.items.size())) return 0;
 	if (buttons.a)
 	{
-		if (m_waitForSelectRelease || !m_items[m_activeItemIndex]->IsSelectable()) return 0;
+		if (m_waitForSelectRelease || !page.items[page.selected]->IsSelectable()) return 0;
 		m_waitForSelectRelease = true;
 		MenuInput::MenuInputBeep();
-		m_items[m_activeItemIndex]->OnSelect();
+		page.items[page.selected]->OnSelect();
 	}
 	else if (buttons.up || buttons.down)
 	{
@@ -9832,110 +10121,111 @@ int MenuBase::OnInput()
 	return 150;
 }
 
-void MenuController::DrawStatusText()
+namespace OutfitOptions
 {
-	if (static_cast<LONG>(m_statusTextMaxTicks - GetTickCount()) > 0)
-	{
-		UI::SET_TEXT_SCALE(0.55, 0.55);
-		UI::SET_TEXT_COLOR_RGBA(255, 255, 255, 255);
-		UI::SET_TEXT_CENTRE(1);
-		UI::SET_TEXT_DROPSHADOW(0, 0, 0, 0, 0);
-		DrawText(0.5, 0.5, const_cast<char *>(m_statusText.c_str()));
-	}
+	enum OutfitOption { NO, YES };
+	constexpr OutfitOption NuevoParaiso = YES;
+	constexpr OutfitOption LegendOfTheEast = NO;
+	constexpr DWORD NuevoParaisoSaddle = 0xAD4A6355;
 }
-
-static const DWORD kClothingHashes[] = {
-	0xA479E260, // Arthur's Gambler's Hat
-	0xD27A6462, // John's Classic Hat
-	0xD44F333A, // John's Gambler's Hat
-	0xB85C9551, // Gunslinger Jacket
-	0x8E7B25F4, // Gunslinger Vest
-	0x50D5054B, // Flannel Overshirt
-	0xBE183EBD, // Black Half Chaps
-	0x53CE18F9, // Rambler Boots
-	0xA02BE8A3, // Plated Rambler Boots
-	0x8675FB36, // Arthur's Pistol Belt
-//	0x2E43D36D, // Legend Of The East Gun Belt
-//	0xB7BD69B6, // Nuevo Paraiso Gun Belt
-	0x48FF3E48, // John's Pistol Belt
-	0x893C30D0, // Arthur's Holster
-	0xFFBC3D1C, // John's Holster
-//	0xA9CBE70B, // Legend Of The East Holster
-//	0xDE5D4F11, // Nuevo Paraiso Holster
-//	0xEDFD6B8E, // Legend Of The East Off-Hand Holster
-//	0xA5A5989A, // John's Off-Hand Holster
-//	0xDC99106D, // Legend Of The East Satchel
-	0x3EC38679, // Arthur's Satchel
-	0x7AF05834, // John's Satchel
-};
 
 static bool UnlockAllOutfits()
 {
-	Any characterGuid[104] = {0};
-	BOOL got = ITEMS::_0x886DFD3E185C8A89(
-		1, (Any*)0,
-		GAMEPLAY::GET_HASH_KEY("CHARACTER"),
-		GAMEPLAY::GET_HASH_KEY("SLOTID_NONE"),
-		characterGuid);
-	if (!got) return false;
+	using namespace OutfitOptions;
 
-	Any wardrobeGuid[104] = {0};
-	BOOL gotWardrobe = ITEMS::_0x886DFD3E185C8A89(
-		1, characterGuid,
-		GAMEPLAY::GET_HASH_KEY("WARDROBE"),
-		GAMEPLAY::GET_HASH_KEY("SLOTID_WARDROBE"),
-		wardrobeGuid);
-	if (!gotWardrobe) return false;
+	const DWORD wardrobeHash = GAMEPLAY::GET_HASH_KEY("WARDROBE");
+	const DWORD slotWardrobe = GAMEPLAY::GET_HASH_KEY("SLOTID_WARDROBE");
+	const DWORD outfitHash = GAMEPLAY::GET_HASH_KEY("OUTFIT");
+	const DWORD addReasonHash = GAMEPLAY::GET_HASH_KEY("ADD_REASON_DEFAULT");
+
+	Any characterGuid[104] = {};
+	if (!ITEMS::_0x886DFD3E185C8A89(1, (Any*)0, GAMEPLAY::GET_HASH_KEY("CHARACTER"),
+		GAMEPLAY::GET_HASH_KEY("SLOTID_NONE"), characterGuid)) return false;
+
+	Any wardrobeGuid[104] = {};
+	if (!ITEMS::_0x886DFD3E185C8A89(1, characterGuid, wardrobeHash, slotWardrobe, wardrobeGuid))
+		return false;
 
 	int added = 0;
-	const DWORD wardrobeHash = GAMEPLAY::GET_HASH_KEY("WARDROBE");
-	const DWORD addReasonHash = GAMEPLAY::GET_HASH_KEY("ADD_REASON_DEFAULT");
-	const DWORD outfitHash   = GAMEPLAY::GET_HASH_KEY("OUTFIT");
-
-	for (int i = 0; i < (int)(sizeof(kClothingHashes) / sizeof(kClothingHashes[0])); i++)
+	auto grant = [&](DWORD hash, Any *parent, DWORD slot, bool equip)
 	{
-		DWORD hash = kClothingHashes[i];
-		if (!hash || hash == 0xFFFFFFFF) continue;
-
+		if (!slot || slot == 0xFFFFFFFF) return;
 		UNLOCK::_0x1B7C5ADA8A6910A0(hash, TRUE);
 		UNLOCK::_0x46B901A8ECDB5A61(hash, TRUE);
 
-		DWORD slotHash = ITEMS::_0x6452B1D357D81742(hash, wardrobeHash);
-		if (slotHash == 0)
-			slotHash = ITEMS::_0x6452B1D357D81742(hash, outfitHash);
-		if (slotHash == 0) continue;
+		Any existing[104] = {};
+		if (ITEMS::_0x886DFD3E185C8A89(1, parent, hash, slot, existing) &&
+			ITEMS::_0xB881CA836CC4B6D4(existing) &&
+			invoke<int>(0xC97E0D2302382211ull, 1, existing, FALSE) > 0) return;
 
-		Any itemGuid[104] = {0};
-		BOOL ok = ITEMS::_0xCB5D11F9508A928D(1, itemGuid, wardrobeGuid, hash, slotHash, 1, addReasonHash);
-		if (ok)
-		{
-			ITEMS::_0x734311E2852760D0(1, itemGuid, TRUE);
-			added++;
-		}
-	}
-	// The Legend Of The East Outfit
-/*
+		Any itemGuid[104] = {};
+		if (!ITEMS::_0xCB5D11F9508A928D(1, itemGuid, parent, hash, slot, 1, addReasonHash)) return;
+		if (equip) ITEMS::_0x734311E2852760D0(1, itemGuid, TRUE);
+		++added;
+	};
+
+	std::unordered_set<DWORD> processed;
+	auto clothing = [&](DWORD hash)
 	{
-		const DWORD kLegendOfTheEastOutfit = 0x7F1041CA;
-		const DWORD slotWardrobe = GAMEPLAY::GET_HASH_KEY("SLOTID_WARDROBE");
+		if (!hash || hash == 0xFFFFFFFF || !processed.insert(hash).second) return;
+		DWORD slot = ITEMS::_0x6452B1D357D81742(hash, wardrobeHash);
+		if (!slot) slot = ITEMS::_0x6452B1D357D81742(hash, outfitHash);
+		grant(hash, wardrobeGuid, slot, true);
+	};
 
-		Any existing[104] = {0};
-		BOOL already = ITEMS::_0x886DFD3E185C8A89(1, characterGuid, kLegendOfTheEastOutfit, slotWardrobe, existing);
-		if (!already)
-		{
-			UNLOCK::_0x1B7C5ADA8A6910A0(kLegendOfTheEastOutfit, TRUE);
-			UNLOCK::_0x46B901A8ECDB5A61(kLegendOfTheEastOutfit, TRUE);
+		clothing(0xD27A6462); // John's Classic Hat
+		clothing(0xD44F333A); // John's Gambler's Hat
+		clothing(0x8E7B25F4); // Gunslinger Vest
+		clothing(0x50D5054B); // Flannel Overshirt
+		clothing(0x53CE18F9); // Rambler Boots
+		clothing(0xA02BE8A3); // Plated Rambler Boots
+		clothing(0xFFBC3D1C); // John's Holster
+//		clothing(0xFFBC3D1C); // John's Off-Hand Holster
+		clothing(0x7AF05834); // John's Satchel
 
-			Any outfitGuid[104] = {0};
-			BOOL ok = ITEMS::_0xCB5D11F9508A928D(1, outfitGuid, characterGuid, kLegendOfTheEastOutfit, slotWardrobe, 1, addReasonHash);
-			if (ok)
-			{
-				ITEMS::_0x734311E2852760D0(1, outfitGuid, TRUE);
-				added++;
-			}
-		}
+	// Nuevo Paraiso Outfit
+	if (NuevoParaiso == YES)
+	{
+		clothing(0x66F75EE9); // Plantation Hat
+		clothing(0xFDB71807); // Rattlesnake Hunting Jacket
+		clothing(0x20244373); // French Dress Shirt
+		clothing(0xF8716430); // Grand Neckerchief
+		clothing(0x5C536CAE); // Range Gloves
+		clothing(0x850EEE39); // Work Pants
+		clothing(0x528F31E6); // Fringed Shotgun Chaps
+		clothing(0xA02BE8A3); // Plated Rambler Boots
+		clothing(0xC589C410); // Western Snake Spurs
+		clothing(0x673A0749); // Cotton Suspenders
+		clothing(0xB7BD69B6); // Gun Belt
+		clothing(0xDE5D4F11); // Holster
+		grant(0x791E3638, characterGuid, slotWardrobe, true); // Outfit
+
+		Any tackGuid[104] = {};
+		if (ITEMS::_0x886DFD3E185C8A89(1, characterGuid, 0x3309E71D, 0xF2F4AB81, tackGuid) && ITEMS::_0xB881CA836CC4B6D4(tackGuid))
+			grant(NuevoParaisoSaddle, tackGuid, GAMEPLAY::GET_HASH_KEY("SLOTID_HORSE_SADDLE"), false); // Saddle
 	}
-*/
+
+	// The Legend Of The East Outfit
+	if (LegendOfTheEast == YES)
+	{
+		clothing(0x50BE4FDC); // Good Big Valley Hat
+		clothing(0xDCCC987F); // Blazing Shotgun Coat
+		clothing(0x116571F8); // Pocket Watch Vest
+		clothing(0x51DB26E0); // French Dress Shirt
+		clothing(0xE508E276); // Neck Scarf
+		clothing(0xA5BA114A); // Cavalry Gloves
+		clothing(0xD878CABC); // Town Pants
+		clothing(0xBE183EBD); // Black Half Chaps
+		clothing(0x2A92455D); // Relentless Boots
+		clothing(0x13629C06); // Vaquero Deluxe Spurs
+		clothing(0x673A0749); // Cotton Suspenders
+		clothing(0x2E43D36D); // Gun Belt
+		clothing(0xA9CBE70B); // Holster
+		clothing(0xEDFD6B8E); // Off-Hand Holster
+		clothing(0xDC99106D); // Satchel
+		grant(0x7F1041CA, characterGuid, slotWardrobe, true); // Outfit
+	}
+
 	ITEMS::_0x9B4E793B1CB6550A();
 	return added > 0;
 }
@@ -10187,6 +10477,27 @@ namespace StoryHorseRename
 		return false;
 	}
 
+	static bool ReadProgramCode(uintptr_t program, vector<uint8_t *> &pages, vector<uint8_t> &code)
+	{
+		uintptr_t pageTable = 0;
+		uint32_t size = 0;
+		if (!Satchel_Read(program + 0x10, pageTable) || !pageTable ||
+			!Satchel_Read(program + 0x1C, size) || size < 0x1000 || size > 0x400000)
+			return false;
+
+		code.resize(size);
+		pages.resize((size + 0x3FFF) >> 14);
+		if (!Satchel_Read(pageTable, pages.data(), pages.size() * sizeof(pages[0]))) return false;
+		for (size_t i = 0; i < pages.size(); ++i)
+		{
+			const size_t offset = i << 14;
+			const size_t length = size - offset < 0x4000 ? size - offset : 0x4000;
+			if (!pages[i] || !Satchel_Read(reinterpret_cast<uintptr_t>(pages[i]), code.data() + offset, length))
+				return false;
+		}
+		return true;
+	}
+
 	static void TryBonusPricePatch(GetScrProgramFn getProgram, uint32_t hash)
 	{
 		static uintptr_t checked = 0;
@@ -10201,22 +10512,10 @@ namespace StoryHorseRename
 		const bool price[] = { HasBonusCashPrice(kBonusHorseItems[0]), HasBonusCashPrice(kBonusHorseItems[1]) };
 		if (!price[0] && !price[1]) return;
 
-		uintptr_t pageTable = 0;
-		uint32_t size = 0;
-		if (!Satchel_Read(program + 0x10, pageTable) || !pageTable ||
-			!Satchel_Read(program + 0x1C, size) || size < 0x1000 || size > 0x400000)
-			return;
-
-		vector<uint8_t> code(size);
-		vector<uint8_t *> pages((size + 0x3FFF) >> 14);
-		if (!Satchel_Read(pageTable, pages.data(), pages.size() * sizeof(pages[0]))) return;
-		for (size_t i = 0; i < pages.size(); ++i)
-		{
-			const size_t offset = i << 14;
-			const size_t length = size - offset < 0x4000 ? size - offset : 0x4000;
-			if (!pages[i] || !Satchel_Read(reinterpret_cast<uintptr_t>(pages[i]), code.data() + offset, length))
-				return;
-		}
+		vector<uint8_t *> pages;
+		vector<uint8_t> code;
+		if (!ReadProgramCode(program, pages, code)) return;
+		const auto size = static_cast<uint32_t>(code.size());
 		checked = program;
 
 		BonusPriceCall hits[2][2] = {};
@@ -10484,22 +10783,10 @@ namespace ShopScript
 		void Install(uintptr_t program, scrNativeHandler *table,
 			const vector<scrNativeHandler> &entries, scrNativeHandler replacement, bool strict)
 		{
-			uintptr_t pageTable = 0;
-			uint32_t size = 0;
-			if (!s_round || !Satchel_Read(program + 0x10, pageTable) || !pageTable ||
-				!Satchel_Read(program + 0x1C, size) || size < 0x1000 || size > 0x400000)
-				return;
-
-			vector<uint8_t *> pages((size + 0x3FFF) >> 14);
-			if (!Satchel_Read(pageTable, pages.data(), pages.size() * sizeof(pages[0]))) return;
-			vector<uint8_t> code(size);
-			for (size_t i = 0; i < pages.size(); ++i)
-			{
-				const size_t offset = i << 14;
-				const size_t length = size - offset < 0x4000 ? size - offset : 0x4000;
-				if (!pages[i] || !Satchel_Read(reinterpret_cast<uintptr_t>(pages[i]), code.data() + offset, length))
-					return;
-			}
+			vector<uint8_t *> pages;
+			vector<uint8_t> code;
+			if (!s_round || !StoryHorseRename::ReadProgramCode(program, pages, code)) return;
+			const auto size = static_cast<uint32_t>(code.size());
 
 			PricePatch patch = {};
 			uint32_t offset = 0;
@@ -10539,7 +10826,7 @@ namespace ShopScript
 	};
 }
 
-namespace OnlineHorsePrices
+namespace HorseSalePrices
 {
 	static constexpr uint32_t clay = joaat_hash("clemenscove");
 	static constexpr uint32_t stable = joaat_hash("shop_horse_shop_sp");
@@ -10644,14 +10931,71 @@ namespace OnlineHorsePrices
 		roundCall.original(&sale);
 	}
 
+	static uintptr_t checkedShop = 0;
+	static uint8_t *bonusRule = nullptr;
+
+	static uint32_t FindBonusRule(const vector<uint8_t> &code, uint8_t matchResult)
+	{
+		constexpr uint8_t head[] = { 0x22, 1, 3, 0, 0, 0x66, 0, 0x3C, 2, 0 };
+		const uint8_t tail[] = { 0x68, 7, 0, matchResult, 0x50, 1, 1, 0x68, 0, 0, 0x2F, 0x50, 1, 1 };
+		uint32_t result = 0;
+		for (uint32_t i = 0; i + sizeof(head) + 12 + sizeof(tail) <= code.size(); ++i)
+		{
+			const auto *p = code.data() + i;
+			if (*p != head[0] || memcmp(p, head, sizeof(head))) continue;
+			const auto *cases = p + sizeof(head);
+			if (StoryHorseRename::ReadOperand(cases) != StoryHorseRename::kBonusHorseItems[1] ||
+				StoryHorseRename::ReadOperand(cases + 6) != StoryHorseRename::kBonusHorseItems[0] ||
+				cases[4] != 9 || cases[5] || cases[10] != 3 || cases[11] ||
+				memcmp(cases + 12, tail, sizeof(tail))) continue;
+			if (result) return 0;
+			result = i + sizeof(head) + 12 + 3;
+		}
+		return result;
+	}
+
+	static void SyncBonusRule(uintptr_t program, bool enable)
+	{
+		constexpr uint8_t yes = 0x09, no = 0x2F;
+		if (program != checkedShop)
+		{
+			checkedShop = 0;
+			bonusRule = nullptr;
+		}
+		if (!program || (!enable && !bonusRule)) return;
+		uint8_t current = 0;
+		if (enable && checkedShop && (!bonusRule ||
+			(Satchel_Read(uintptr_t(bonusRule), current) && current == no))) return;
+
+		vector<uint8_t *> pages;
+		vector<uint8_t> code;
+		if (!StoryHorseRename::ReadProgramCode(program, pages, code)) return;
+		const uint32_t offset = FindBonusRule(code, enable ? yes : no);
+		auto *op = offset ? StoryHorseRename::CodePtr(pages.data(), static_cast<uint32_t>(code.size()), offset) : nullptr;
+		if (enable)
+		{
+			checkedShop = program;
+			bonusRule = op && StoryHorseRename::WritePriceOpcode(op, yes, no) ? op : nullptr;
+		}
+		else
+		{
+			if (op == bonusRule && !StoryHorseRename::WritePriceOpcode(op, no, yes)) return;
+			checkedShop = 0;
+			bonusRule = nullptr;
+		}
+	}
+
 	static void SellPrice(scrNativeCallContext *ctx)
 	{
-		if (!active || !g_donorMode || ctx->m_ArgCount != 3 || !ctx->m_Args || !ctx->m_ReturnValue ||
+		if (!active || ctx->m_ArgCount != 3 || !ctx->m_Args || !ctx->m_ReturnValue ||
 			ctx->GetArg<uint32_t>(1) != sellCost) return sellCall.original(ctx);
 		const auto item = ctx->GetArg<uint32_t>(0);
-		int base = 0;
-		for (int d = 0; d < F_COUNT; ++d)
-			if (kDonors[d].item == item) { base = MappedCents(d, 0); break; }
+		int base = bonusRule ? StableUnlocker::BonusResaleCents(item) : 0;
+		if (!base && g_donorMode)
+		{
+			for (int d = 0; d < F_COUNT; ++d)
+				if (kDonors[d].item == item) { base = MappedCents(d, 0); break; }
+		}
 		auto *out = ctx->GetArg<uint64_t *>(2);
 		if (!base || !out || uint32_t(out[4]) != 10) return sellCall.original(ctx);
 		out[3] = 1;
@@ -10664,7 +11008,7 @@ namespace OnlineHorsePrices
 	{
 		pendingCents = 0;
 		static ULONGLONG next = 0;
-		if (!enable && !active && !rankCall.table && !roundCall.table && !sellCall.table) return;
+		if (!enable && !active && !rankCall.table && !roundCall.table && !sellCall.table && !bonusRule) return;
 		const auto now = GetTickCount64();
 		if (enable && active && now < next) return;
 		next = now + 100;
@@ -10672,15 +11016,18 @@ namespace OnlineHorsePrices
 		static const auto program = StoryHorseRename::ResolveGetProgram();
 		static const auto lookup = ResolveNativeHandlerLookup();
 		if (!program || !lookup) return;
-		if (enable && !getModel) getModel = lookup(0xDA76A9F39210D365ull);
+		const bool onlinePrices = enable && g_enabled;
+		if (onlinePrices && !getModel) getModel = lookup(0xDA76A9F39210D365ull);
 
 		scrNativeHandler *table = nullptr;
 		uint32_t count = 0;
 		if (!ShopScript::GetLiveTable(program, clay, table, count)) table = nullptr;
-		roundCall.Sync(table, count, enable && getModel, lookup);
-		rankCall.Sync(table, count, enable && roundCall.table, lookup);
-		if (!ShopScript::GetLiveTable(program, stable, table, count)) table = nullptr;
+		roundCall.Sync(table, count, onlinePrices && getModel, lookup);
+		rankCall.Sync(table, count, onlinePrices && roundCall.table, lookup);
+		uintptr_t shop = 0;
+		if (!ShopScript::GetLiveTable(program, stable, table, count, &shop)) table = nullptr;
 		sellCall.Sync(table, count, enable, lookup);
+		SyncBonusRule(table ? shop : 0, enable && g_stableUnlocker && sellCall.table);
 	}
 }
 
@@ -10704,48 +11051,13 @@ namespace HorseFence
 		return ped && ENTITY::DOES_ENTITY_EXIST(ped) && ENTITY::GET_ENTITY_MODEL(ped) == clayModel;
 	}
 
-	static bool ClivePresent()
-	{
-		constexpr DWORD cliveModel = joaat_hash("CS_CLIVE");
-		auto present = [&](Ped ped) {
-			if (!ShopHorseExists({ped, cliveModel}) || !ENTITY::IS_ENTITY_VISIBLE(ped) ||
-				PED::IS_PED_DEAD_OR_DYING(ped, TRUE) || PED::IS_PED_FATALLY_INJURED(ped)) return false;
-			const auto pos = ENTITY::GET_ENTITY_COORDS(ped, TRUE, TRUE);
-			const float x = pos.x - 717.0f, y = pos.y + 828.0f, z = pos.z - 50.0f;
-			return x * x + y * y + z * z <= 25.0f * 25.0f;
-		};
-		static Ped clive = 0;
-		static ULONGLONG nextSearch = 0;
-		if (present(clive)) return true;
-		clive = 0;
-		const auto now = GetTickCount64();
-		if (now < nextSearch) return false;
-		nextSearch = now + 500;
-		Ped ped = 0;
-		auto *slot = getStaticPtr("clemenscove", 178 + 23);
-		if (slot && Satchel_Read(uintptr_t(slot), ped) && present(ped))
-		{
-			clive = ped;
-			return true;
-		}
-		int nearby[256];
-		const int count = SafeWorldGetAllPeds(nearby, _countof(nearby));
-		for (int i = 0; i < count && i < int(_countof(nearby)); ++i)
-			if (present(nearby[i]))
-			{
-				clive = nearby[i];
-				return true;
-			}
-		return false;
-	}
-
 	static bool TradeUnlocked()
 	{
 		return WorldMarkers::StoryMissionState(1835011, 19) >= 5 && !GAMEPLAY::GET_MISSION_FLAG() &&
 			SCRIPT::_GET_NUMBER_OF_INSTANCES_OF_SCRIPT_WITH_NAME_HASH(joaat_hash("grays2")) == 0;
 	}
 
-	static bool CanTrade(bool braithwaite)
+	static bool CanTrade(bool delivering)
 	{
 		if (!enabled || !visiting || !IsClay(vendor) || !ENTITY::IS_ENTITY_VISIBLE(vendor) ||
 			PED::IS_PED_DEAD_OR_DYING(vendor, TRUE) || PED::IS_PED_FATALLY_INJURED(vendor) ||
@@ -10755,7 +11067,7 @@ namespace HorseFence
 		const auto p = ENTITY::GET_ENTITY_COORDS(player, TRUE, TRUE);
 		const auto v = ENTITY::GET_ENTITY_COORDS(vendor, TRUE, TRUE);
 		const float dx = p.x - v.x, dy = p.y - v.y, dz = p.z - v.z;
-		return dx * dx + dy * dy + dz * dz <= 6.66f && (!braithwaite || ClivePresent());
+		return dx * dx + dy * dy + dz * dz <= (delivering ? 25.0f : 6.66f);
 	}
 
 	static Ped FindClay()
@@ -10791,8 +11103,11 @@ namespace HorseFence
 		bool requested = false;
 		bool available = false;
 		bool hadCarryBlock = false;
+		ULONGLONG nextBrandCheck = 0;
 		int64_t restock = 0;
 		ULONGLONG nextActivity = 0;
+
+		bool IsBraithwaite() const { return variants.front().braithwaite; }
 	};
 	static vector<PastureHorse> pasture;
 	static size_t cursor = 0;
@@ -10833,6 +11148,7 @@ namespace HorseFence
 			ENTITY::SET_PED_AS_NO_LONGER_NEEDED(&h.horse.ped);
 		}
 		h.horse.ped = 0;
+		h.nextBrandCheck = 0;
 		h.requested = false;
 		h.available = false;
 		h.nextActivity = 0;
@@ -10865,6 +11181,16 @@ namespace HorseFence
 	};
 	static constexpr int pointCount = _countof(pasturePoints);
 
+	static bool FreePasturePoint(int index, Vector3 &position)
+	{
+		const auto &point = pasturePoints[index];
+		float z = 0.0f;
+		if (!GAMEPLAY::GET_GROUND_Z_FOR_3D_COORD(point.x, point.y, 56.0f, &z, FALSE) ||
+			z < 46 || z > 53 || PED::IS_ANY_PED_NEAR_POINT(point.x, point.y, z, 3.8f)) return false;
+		position = {point.x, point.y, z};
+		return true;
+	}
+
 	static bool Inside(const Vector3 &pos)
 	{
 		static constexpr PasturePoint fence[] = {
@@ -10888,6 +11214,18 @@ namespace HorseFence
 		for (int i = 0; i < kSlots; ++i)
 			if (SlotPed(i) == ped) return true;
 		return false;
+	}
+
+	static string RegularPrice(const string &model, int price)
+	{
+		for (const auto &group : pasture)
+		{
+			if (group.IsBraithwaite()) continue;
+			for (const auto &variant : group.variants)
+				if (!_stricmp(variant.model.c_str(), model.c_str()))
+					return variant.price != price ? variant.priceDisplay : string{};
+		}
+		return {};
 	}
 
 	static int StockGender(int offer)
@@ -10936,15 +11274,6 @@ namespace HorseFence
 		h.rotate = false;
 	}
 
-	static void PickSpecialOffers()
-	{
-		for (auto &group : specialOffers)
-		{
-			auto &choices = group.second;
-			if (choices.size() > 1) swap(choices.front(), choices[size_t(rand()) % choices.size()]);
-		}
-	}
-
 	static void Configure()
 	{
 		vector<PastureHorse> next;
@@ -10953,21 +11282,16 @@ namespace HorseFence
 			auto &menu = g_stables[stableIndex].horses;
 			vector<HorseEntry> offers;
 			offers.swap(menu);
+			stable_partition(offers.begin(), offers.end(), [](const HorseEntry &e) { return e.braithwaite; });
 			for (const auto &offer : offers)
 			{
-				if (offer.braithwaite)
-				{
-					if (offer.fenceBreed) specialOffers[offer.fenceBreed].push_back(menu.size());
-					menu.push_back(offer);
-					continue;
-				}
 				const DWORD model = Joaat(offer.model.c_str());
 				if (!STREAMING::IS_MODEL_IN_CDIMAGE(model) || !STREAMING::IS_MODEL_VALID(model) ||
 					!invoke<BOOL>(0x772A1969F649E902ull, model)) continue;
 				if (offer.fenceBreed)
 				{
 					auto group = find_if(next.begin(), next.end(), [&](const PastureHorse &h) {
-						return h.variants.front().fenceBreed == offer.fenceBreed;
+						return h.IsBraithwaite() == offer.braithwaite && h.variants.front().fenceBreed == offer.fenceBreed;
 					});
 					if (group != next.end())
 					{
@@ -10986,7 +11310,7 @@ namespace HorseFence
 			{
 				const auto key = h.variants.front().fenceBreed;
 				auto old = find_if(pasture.begin(), pasture.end(), [&](const PastureHorse &p) {
-					if (p.variants.front().fenceBreed != key) return false;
+					if (p.IsBraithwaite() != h.IsBraithwaite() || p.variants.front().fenceBreed != key) return false;
 					return key || (p.horse.model == Joaat(h.variants.front().model.c_str()) && p.gender == h.variants.front().gender);
 				});
 				if (old != pasture.end())
@@ -11009,7 +11333,6 @@ namespace HorseFence
 				PickHorse(h);
 			}
 		}
-		if (visiting) PickSpecialOffers();
 		for (auto &h : pasture) Release(h);
 		pasture.swap(next);
 		cursor = 0;
@@ -11045,29 +11368,36 @@ namespace HorseFence
 			h.requested = true;
 		}
 		if (!STREAMING::HAS_MODEL_LOADED(model)) return;
-		float x, y, z = 0;
-		for (int tries = 0; ; ++tries)
+		Vector3 point = {};
+		for (int tries = 0; !FreePasturePoint(h.point, point); ++tries)
 		{
-			x = pasturePoints[h.point].x;
-			y = pasturePoints[h.point].y;
-			if (GAMEPLAY::GET_GROUND_Z_FOR_3D_COORD(x, y, 56.0f, &z, FALSE) && z >= 46 && z <= 53 &&
-				!PED::IS_ANY_PED_NEAR_POINT(x, y, z, 3.8f)) break;
 			h.point = (h.point + 7) % pointCount;
 			if (tries == 4) return;
 		}
+		const float x = point.x, y = point.y, z = point.z;
 		const float dx = x - player.x, dy = y - player.y;
-		if (h.restock && (dx * dx + dy * dy < 100.0f || CAM::IS_SPHERE_VISIBLE(x, y, z + 1.0f, 2.5f))) return;
+		if (h.restock && (dx * dx + dy * dy < 100.0f || CAM::IS_SPHERE_VISIBLE(x, y, z + 1.0f, 2.5f)))
+		{
+			h.point = (h.point + 7) % pointCount;
+			return;
+		}
 		const Ped ped = PED::CREATE_PED(model, x, y, z, float(rand() % 360), FALSE, TRUE, FALSE, FALSE);
 		STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED(model);
 		h.requested = false;
 		if (!ped || !ENTITY::DOES_ENTITY_EXIST(ped)) return;
+		if (!ENTITY::IS_ENTITY_A_MISSION_ENTITY(ped)) ENTITY::SET_ENTITY_AS_MISSION_ENTITY(ped, TRUE, FALSE);
 		h.horse.ped = ped;
 		h.restock = 0;
 		PED::SET_PED_VISIBLE(ped, TRUE);
 		ENTITY::_0x9587913B9E772D29(ped, TRUE);
 		if (h.sex < 0) h.sex = h.gender >= 0 ? h.gender : rand() % 2;
 		invoke<Void>(0x5653AB26C82938CFull, ped, 0xA28B, h.sex == 1 ? 0.0f : 1.0f);
-		PED::_0xCC8CA3E88256E58F(ped, FALSE, TRUE, TRUE, FALSE, FALSE);
+		if (h.IsBraithwaite())
+		{
+			Braithwaite::ApplyBrand(ped);
+			h.nextBrandCheck = GetTickCount64() + 1500;
+		}
+		else PED::_0xCC8CA3E88256E58F(ped, FALSE, TRUE, TRUE, FALSE, FALSE);
 		PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(ped, FALSE);
 		ANIMALTUNING::_0xAEB97D84CDF3C00B(ped, FALSE);
 		LockStock(h, true);
@@ -11095,6 +11425,11 @@ namespace HorseFence
 		}
 		h.restock = 0;
 		h.available = !lassoed && !Taken(ped) && PED::_0xA0BC8FAED8CFEB3C(ped) && ENTITY::IS_ENTITY_VISIBLE(ped);
+		if (h.available && h.IsBraithwaite() && now >= h.nextBrandCheck)
+		{
+			h.nextBrandCheck = now + 3000;
+			if (!Braithwaite::HasBrand(ped)) Braithwaite::ApplyBrand(ped);
+		}
 		if (!h.available || now < h.nextActivity || PED::IS_PED_FLEEING(ped) ||
 			PED::IS_PED_USING_ANY_SCENARIO(ped) || PED::IS_PED_INJURED(ped) ||
 			PED::IS_PED_RAGDOLL(ped) || ENTITY::GET_ENTITY_SPEED(ped) > 0.4f) return;
@@ -11112,6 +11447,7 @@ namespace HorseFence
 
 	static void Visit(bool story, ULONGLONG now)
 	{
+		static ULONGLONG priorityUntil = 0;
 		static uint32_t storyThread = 0;
 		static bool loading = false;
 		if (!story) loading = true;
@@ -11170,7 +11506,8 @@ namespace HorseFence
 		}
 		if (!visiting)
 		{
-			PickSpecialOffers();
+			priorityUntil = now + 2000;
+			cursor = 0;
 			visiting = true;
 			nextVendor = 0;
 		}
@@ -11178,6 +11515,19 @@ namespace HorseFence
 		{
 			nextVendor = now + 750;
 			vendor = TradeUnlocked() ? FindClay() : 0;
+		}
+		if (now < priorityUntil)
+		{
+			bool waiting = false;
+			for (auto &h : pasture)
+			{
+				if (!h.IsBraithwaite()) break;
+				if (h.horse.ped || h.restock) continue;
+				SpawnInPasture(h, pos);
+				if (!h.horse.ped) waiting = true;
+			}
+			if (waiting) return;
+			priorityUntil = 0;
 		}
 		for (size_t i = 0; i < 2 && i < pasture.size(); ++i)
 		{
@@ -11337,7 +11687,7 @@ namespace SaddleStats
 	static bool Read(const char *ini, Saddle &saddle)
 	{
 		char line[128];
-		DWORD length = GetPrivateProfileStringA("SaddleCustomStats", saddle.name, "", line, sizeof(line), ini);
+		DWORD length = GetPrivateProfileStringA("Saddle_Custom_Stats", saddle.name, "", line, sizeof(line), ini);
 		if (!length || length >= sizeof(line) - 1) return false;
 		Values values = {};
 		const char *p = line;
@@ -13548,6 +13898,7 @@ namespace StableUnlocker
 	static constexpr uint32_t kScript = joaat_hash("shop_horse_shop_sp");
 	static constexpr uint32_t kStockScript = joaat_hash("short_update");
 	static constexpr uint32_t kStock = joaat_hash("ST_HORSE_SHOP");
+	static constexpr bool showOwnedSaddle = OutfitOptions::NuevoParaiso == OutfitOptions::YES;
 	static constexpr uint32_t kHorse = joaat_hash("HORSE");
 	static constexpr uint32_t kMissionComplete = joaat_hash("INV_REQ_TYPE_MISSION_COMPLETE");
 	static constexpr uint32_t kMissionRunning = joaat_hash("INV_REQ_TYPE_MISSION_RUNNING");
@@ -13566,6 +13917,7 @@ namespace StableUnlocker
 		vector<scrNativeHandler *> requirementSlots;
 		vector<scrNativeHandler *> costSlots;
 		bool active = false;
+		bool unlocker = false;
 	};
 
 	static GetScrProgramFn s_getProgram = nullptr;
@@ -13631,6 +13983,11 @@ namespace StableUnlocker
 	static bool IsBonusHorse(uint32_t item)
 	{
 		return item == kBonusThoroughbred || item == kBonusArdennes;
+	}
+
+	static int BonusResaleCents(uint32_t item)
+	{
+		return g_stableUnlocker && IsBonusHorse(item) ? kBonusPrice : 0;
 	}
 
 	static uint32_t KnownStockRegion(uint32_t item)
@@ -13882,16 +14239,24 @@ namespace StableUnlocker
 		auto *rule = hasArgs ? ctx->GetArg<uint64_t *>(4) : nullptr;
 		s_requirement(ctx);
 		const auto &script = ScriptState<Script>();
-		if (!script.active || !g_stableUnlocker) return;
+		if (!script.active) return;
 		const bool returned = ctx->m_ReturnValue && *static_cast<const uint32_t *>(ctx->m_ReturnValue);
-		if (!returned || !rule || !item || IsDonorItem(item)) return;
+		if (!returned || !rule || !item || static_cast<int32_t>(rule[2]) != 1) return;
 
 		const auto type = static_cast<uint32_t>(rule[0]);
 		const auto target = static_cast<uint32_t>(rule[1]);
+		if (showOwnedSaddle && stock == kStock && item == OutfitOptions::NuevoParaisoSaddle &&
+			type == joaat_hash("INV_REQ_GAME_EDITION_ULTIMATE") && target == 0x614094ED)
+		{
+			rule[0] = 0x54359C42;
+			rule[1] = item;
+			return;
+		}
+		if (!g_stableUnlocker || IsDonorItem(item)) return;
 		const auto *known = KnownStockRule(item);
 		const bool editionRule = IsBonusEditionRule(item, type);
 		const bool stockRule = known && known->type == type && known->target == target;
-		if (static_cast<int32_t>(rule[2]) != 1 || (stock != kStock && !editionRule && !stockRule)) return;
+		if (stock != kStock && !editionRule && !stockRule) return;
 
 		if (editionRule)
 		{
@@ -13949,7 +14314,7 @@ namespace StableUnlocker
 		s_group = lookup(0x76C752D788A76813ull);
 		s_itemInfo = lookup(0xFE90ABBCBFDC13B2ull);
 		s_cashCost = lookup(0x74F7928816E4E181ull);
-		if (!s_requirement || !s_inventoryItem || !s_group || !s_itemInfo || !s_cashCost)
+		if (!s_requirement || (g_stableUnlocker && (!s_inventoryItem || !s_group || !s_itemInfo || !s_cashCost)))
 			return false;
 
 		vector<scrNativeHandler> entries(count);
@@ -13958,12 +14323,14 @@ namespace StableUnlocker
 		script.requirementSlots.reserve(count);
 		script.costSlots.reserve(count);
 		script.table = table;
-		if (Script != kStockScript)
+		script.unlocker = g_stableUnlocker;
+		const bool priceHooks = script.unlocker && Script != kStockScript;
+		if (priceHooks)
 		{
 			script.pricing.s_round = lookup(0xF2DB717A73826179ull);
 			script.pricing.Install(program, table, entries, RoundHorsePrice<Script>, false);
 		}
-		const bool useCashHook = Script != kStockScript && !script.pricing.s_price.address;
+		const bool useCashHook = priceHooks && !script.pricing.s_price.address;
 		for (size_t i = 0; i < entries.size(); ++i)
 		{
 			if (entries[i] == s_requirement)
@@ -14003,7 +14370,7 @@ namespace StableUnlocker
 		uintptr_t program = 0;
 		if (!ShopScript::GetLiveTable(s_getProgram, Script, table, count, &program)) table = nullptr;
 		if (!enabled || script.incompatible != table) script.incompatible = nullptr;
-		if (script.active && enabled && script.table == table) return;
+		if (script.active && enabled && script.table == table && script.unlocker == g_stableUnlocker) return;
 		if (script.table && !Restore<Script>(script, table)) return;
 		if (!enabled || !table || table == script.incompatible) return;
 		if (!Install<Script>(script, program, table, count))
@@ -14012,7 +14379,8 @@ namespace StableUnlocker
 
 	static void Tick()
 	{
-		if (!g_stableUnlocker && !s_shop.table && !s_alternateShop.table && !s_stock.table)
+		const bool needed = g_stableUnlocker || showOwnedSaddle;
+		if (!needed && !s_shop.table && !s_alternateShop.table && !s_stock.table)
 		{
 			s_shop.incompatible = nullptr;
 			s_alternateShop.incompatible = nullptr;
@@ -14023,7 +14391,7 @@ namespace StableUnlocker
 		const DWORD now = GetTickCount();
 		if (now - last < 100) return;
 		last = now;
-		const bool enabled = g_stableUnlocker &&
+		const bool enabled = needed &&
 			!NETWORK::NETWORK_IS_SESSION_ACTIVE() && !NETWORK::NETWORK_IS_GAME_IN_PROGRESS();
 		if (enabled && !s_getProgram)
 		{
@@ -16376,6 +16744,12 @@ namespace Braithwaite
 		return invoke<BOOL>(0x98082246107A6ACFull, horse, brand) != 0;
 	}
 
+	static void ApplyBrand(Ped horse)
+	{
+		PED::_0x1902C4CFCC5BE57C(horse, brand);
+		PED::_0xCC8CA3E88256E58F(horse, FALSE, TRUE, TRUE, FALSE, FALSE);
+	}
+
 	static void ObserveTemporary()
 	{
 		const Ped ped = invoke<Ped>(0xD3F7445CEA2E5035ull, PLAYER::PLAYER_ID());
@@ -16462,8 +16836,7 @@ namespace Braithwaite
 			return;
 		}
 		if (h.applied && now - h.applied < (h.retries < 2 ? 1500u : 15000u)) return;
-		invoke<Void>(0x1902C4CFCC5BE57Cull, ped, brand);
-		invoke<Void>(0xCC8CA3E88256E58Full, ped, false, true, true, false, false);
+		ApplyBrand(ped);
 		h.applied = now;
 		++h.retries;
 	}
