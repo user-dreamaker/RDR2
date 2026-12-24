@@ -82,10 +82,11 @@ namespace HorseFence
 	static void Tick();
 	static void Update(bool active);
 }
+namespace LockdownReturn { static void Begin(); static void Restore(); static bool Tick(Ped ped, bool ready, bool &newStory); }
 static void BountyFreeRoam_Tick();
 static void NoForcedHolstering_Tick();
 static void StableNpcCalm_Tick();
-static void BlanketRemover_Tick();
+static void BlanketRemover_Tick(StableShopFrame &stable);
 namespace RoadEncounters { static void ReleaseEscortBlock(); static void ReleaseRaceBlock(); }
 static void RoadEncounters_Tick();
 namespace FunctionalBandana { static void Tick(Ped ped); }
@@ -140,6 +141,7 @@ BOOL APIENTRY DllMain(HMODULE hInstance, DWORD reason, LPVOID lpReserved)
 		{
 			RoadEncounters::ReleaseEscortBlock();
 			RoadEncounters::ReleaseRaceBlock();
+			LockdownReturn::Restore();
 			MangyBackup::Restore();
 			NoAutosaveAlert::Restore();
 			Satchel_CancelScan();
@@ -192,8 +194,10 @@ static bool g_legendaryAnimals = false;
 static bool g_talismansTrinkets = false;
 static bool g_pamphlets = false;
 static bool g_dreamcatchers = false;
+static bool g_cigaretteCards = false;
+static bool g_dinosaurBones = false;
+static bool g_rockCarvings = false;
 static bool g_gangs = false;
-static bool g_treasureMaps = false;
 
 int g_perfectHorses = 1;
 int g_perfectHorsesHealth = 6;
@@ -363,13 +367,16 @@ struct MarkerEntry
 	string name;
 	float x = 0, y = 0, z = 0;
 	int sprite = 0;
-	enum class TrophyHint { Item, RandomLoot, BothEarrings, Mail, Treasure };
+	enum class TrophyHint { Item, RandomLoot, BothEarrings, Mail, Landmarks };
 	TrophyHint trophyHint = TrophyHint::Item;
 	int trophy = -1, racePoint = -1, horse = -1, legend = -1;
 	Hash overlay = 0, currentOverlay = 0;
 	int earringSite = -1;
 	int pamphlet = -1;
-	int hideout = -1, treasure = -1;
+	int hideout = -1;
+	enum class Find { None, Card, Bone, Carving };
+	Find find = Find::None;
+	int findIndex = -1;
 	bool laramie = false;
 	uint32_t dreamcatcherBit = 0;
 	vector<Hash> requiredItems;
@@ -1964,8 +1971,10 @@ static void LoadConfig(bool newSession)
 	g_talismansTrinkets = GetPrivateProfileIntA("Marker", "Talismans_Trinkets", 0, iniPath.c_str()) == 1;
 	g_pamphlets = GetPrivateProfileIntA("Marker", "Pamphlets", 0, iniPath.c_str()) == 1;
 	g_dreamcatchers = GetPrivateProfileIntA("Marker", "Dreamcatchers", 0, iniPath.c_str()) == 1;
+	g_cigaretteCards = GetPrivateProfileIntA("Marker", "Cigarette_Cards", 0, iniPath.c_str()) == 1;
+	g_dinosaurBones = GetPrivateProfileIntA("Marker", "Dinosaur_Bones", 0, iniPath.c_str()) == 1;
+	g_rockCarvings = GetPrivateProfileIntA("Marker", "Rock_Carvings", 0, iniPath.c_str()) == 1;
 	g_gangs = GetPrivateProfileIntA("Marker", "Gangs", 0, iniPath.c_str()) == 1;
-	g_treasureMaps = GetPrivateProfileIntA("Marker", "Treasure_Maps", 0, iniPath.c_str()) == 1;
 
 	if (GetFileAttributesA(iniPath.c_str()) == INVALID_FILE_ATTRIBUTES)
 		return;
@@ -2503,8 +2512,10 @@ static void LoadConfig(bool newSession)
 
 			if (_stricmp(name.c_str(), "Pamphlets") == 0 ||
 				_stricmp(name.c_str(), "Gangs") == 0 ||
-				_stricmp(name.c_str(), "Treasure_Maps") == 0 ||
 				_stricmp(name.c_str(), "Dreamcatchers") == 0 ||
+				_stricmp(name.c_str(), "Cigarette_Cards") == 0 ||
+				_stricmp(name.c_str(), "Dinosaur_Bones") == 0 ||
+				_stricmp(name.c_str(), "Rock_Carvings") == 0 ||
 				_stricmp(name.c_str(), "Talismans_Trinkets") == 0 ||
 				_stricmp(name.c_str(), "Random_Encounters|Horse_Race") == 0 ||
 				_stricmp(name.c_str(), "Random_Encounters|Escort") == 0 ||
@@ -2686,7 +2697,6 @@ namespace F2Menu
 	static void Banner(float x, float y, float w, const string &label, bool stable)
 	{
 		constexpr float h = 0.100f;
-		if (!stable) Brush("selection_box_bg_1c", x, y, w, h, {160, 4, 8, 240});
 		if (ink.loaded) ink.Draw("menu_header_1a", x, y, w, h, white);
 		const size_t split = label.find('|');
 		if (stable && split != string::npos)
@@ -2697,7 +2707,7 @@ namespace F2Menu
 			return;
 		}
 		const float scale = Fit(label, w - 0.037f, 0.64f) * (stable ? 0.78f : 1.0f);
-		Label(x + w * 0.5f, y + h * (stable ? 0.56f : 0.5f), label, scale, white, true, true);
+		Label(x + w * 0.5f, y + h * 0.56f, label, scale, white, true, true);
 	}
 
 	static void Line(float x, float y, float w)
@@ -3932,6 +3942,7 @@ void main()
 	LoadConfig(true);
 	Braithwaite::Reset();
 	MangyBackup::Begin();
+	LockdownReturn::Begin();
 
 	OnlineHorses_Init();
 
@@ -3973,6 +3984,7 @@ void main()
 			refreshHeld = refreshDown;
 		}
 
+		BountyFreeRoam_Tick();
 		NoAutosaveAlert::Tick();
 		SaddleStats::Tick();
 		MangyBackup::Tick();
@@ -4075,9 +4087,8 @@ void main()
 				const PhraseAction action = ReadPhraseKeyboard(PhraseKeyboard::Outfits);
 				if (action == PhraseAction::Editing) break;
 
-				if (action == PhraseAction::Submit && FindTypedPhrase(g_outfitPhrases) >= 0)
+				if (action == PhraseAction::Submit && FindTypedPhrase(g_outfitPhrases) >= 0 && UnlockAllOutfits())
 				{
-					UnlockAllOutfits();
 					UINT64 cash = invoke<UINT64>(0x0C02DABFA3B98176);
 					if (cash > 0)
 					{
@@ -4356,7 +4367,6 @@ void main()
 			}
 		}
 
-		BountyFreeRoam_Tick();
 		NoForcedHolstering_Tick();
 		StableNpcCalm_Tick();
 
@@ -4398,7 +4408,7 @@ void main()
 		StableShopFrame stable;
 		OnlineHorses_Tick(stable);
 		Braithwaite::Tick(stable);
-		BlanketRemover_Tick();
+		BlanketRemover_Tick(stable);
 		StoryHorseRename_Tick();
 		HorseFence::Tick();
 		Satchel_Tick(stable);
@@ -5036,6 +5046,15 @@ static void BountyFreeRoam_Tick()
 	Ped ped = PLAYER::PLAYER_PED_ID();
 	Player player = PLAYER::PLAYER_ID();
 	bool havePed = ENTITY::DOES_ENTITY_EXIST(ped) && PLAYER::IS_PLAYER_PLAYING(player);
+	bool newStory = false;
+	const bool restoring = LockdownReturn::Tick(ped, havePed, newStory);
+	if (newStory)
+	{
+		s_lawEnabled = s_lawOff = s_disguised = s_lastMaskState = false;
+		s_wantedZeroSince = s_lastRegion = s_lastMask = 0;
+		g_lawBlips.clear();
+		SniperHook_SetDisguised(restoring);
+	}
 
 	if (g_clear_All_Bounties_and_Lockdown_Areas == 0)
 	{
@@ -5064,7 +5083,11 @@ static void BountyFreeRoam_Tick()
 		return;
 	}
 
-	if (!havePed) return;
+	if (!havePed)
+	{
+		SniperHook_SetDisguised(restoring);
+		return;
+	}
 	s_wasActive = true;
 
 	Vector3 lawPos = ENTITY::GET_ENTITY_COORDS(ped, TRUE, TRUE);
@@ -5072,7 +5095,7 @@ static void BountyFreeRoam_Tick()
 
 	DWORD now = GetTickCount();
 
-	bool maskedNow = IsFaceCovered(ped);
+	bool maskedNow = restoring || IsFaceCovered(ped);
 	bool maskChanged = (maskedNow != s_lastMaskState);
 	s_lastMaskState = maskedNow;
 	if (maskChanged || now - s_lastMask >= 100)
@@ -5422,7 +5445,7 @@ static void Detour_IsEntityInAngledArea(scrNativeCallContext* ctx)
 	if (g_disguised && ctx && ctx->m_Args && ctx->m_ArgCount > 1 &&
 		ctx->GetArg<uint32_t>(1) == GUARMA_ORIGIN_X_BITS)
 	{
-		ctx->m_ReturnValue = (void*)0;
+		if (ctx->m_ReturnValue) *static_cast<BOOL *>(ctx->m_ReturnValue) = FALSE;
 		return;
 	}
 
@@ -9709,6 +9732,534 @@ namespace FunctionalBandana
 	}
 }
 
+namespace LockdownReturn
+{
+	constexpr int origin = 40 + 9 + 7;
+	constexpr int districtFlags = 40 + 431 + 1;
+	constexpr int townFlags = 23118 + 1;
+	constexpr uint32_t locked = 1u << 25;
+
+	struct Change
+	{
+		int index;
+		uint32_t mask, before, after;
+	};
+	static Change changes[5] = {};
+	static int count = 0;
+	static uint32_t owner = 0;
+
+	static void Restore()
+	{
+		uint32_t thread = 0;
+		if (!count) return;
+		if (!RdG(24, thread)) return;
+		while (count)
+		{
+			const auto &c = changes[--count];
+			uint32_t value = 0;
+			if (thread == owner && RdG(c.index, value) && (value & c.mask) == c.after)
+				WrG(c.index, (value & ~c.mask) | c.before);
+		}
+	}
+
+	static bool ChangeField(int index, uint32_t mask, uint32_t bits)
+	{
+		uint32_t value = 0;
+		if (!RdG(index, value)) return false;
+		if ((value & mask) == bits) return true;
+		if (count >= int(sizeof(changes) / sizeof(changes[0])) || !WrG(index, (value & ~mask) | bits)) return false;
+		changes[count++] = { index, mask, value & mask, bits };
+		return true;
+	}
+
+	struct ReturnState
+	{
+		uint32_t thread, phase, model;
+		Vector3 target;
+		bool captured, selecting, restricted, pending, death;
+	};
+	static ReturnState load = {};
+
+	static bool ReadCoord(int index, float &value)
+	{
+		uint32_t bits = 0;
+		if (!RdG(index, bits)) return false;
+		memcpy(&value, &bits, sizeof(value));
+		return std::isfinite(value);
+	}
+
+	static bool Valid(const Vector3 &p)
+	{
+		return (p.x || p.y) && fabsf(p.x) <= 9000.0f && fabsf(p.y) <= 10000.0f && p.z >= -250.0f && p.z <= 2000.0f;
+	}
+
+	static int District(const Vector3 &p)
+	{
+		switch (ZONE::_0x43AD8FC02B429D33(p.x, p.y, p.z, 10))
+		{
+		case joaat_hash("GREATPLAINS"): return 4;
+		case joaat_hash("GUARMAD"): return 8;
+		case joaat_hash("TALLTREES"): return 12;
+		case joaat_hash("GAPTOOTHRIDGE"): return 13;
+		case joaat_hash("RIOBRAVO"): return 14;
+		case joaat_hash("CHOLLASPRINGS"): return 15;
+		case joaat_hash("HENNIGANSSTEAD"): return 16;
+		default: return -1;
+		}
+	}
+
+	static bool TownLocked(int town)
+	{
+		uint32_t flags = 0;
+		return town >= 0 && town <= 150 && RdG(townFlags + town * 11, flags) && (flags & locked);
+	}
+
+	static int TownAt(const Vector3 &p)
+	{
+		for (int i = 0; i <= 150; ++i)
+		{
+			uint32_t volume = 0;
+			if (TownLocked(i) && RdG(1888801 + 1 + i * 35 + 3, volume) && volume &&
+				invoke<BOOL>(0x92A78D0BEDB332A3ull, volume) &&
+				invoke<BOOL>(0xF256A75210C5C0EBull, volume, p.x, p.y, p.z)) return i;
+		}
+		return -1;
+	}
+
+	static bool Blocked(int district)
+	{
+		uint32_t flags = 0;
+		return district >= 0 && district < 17 && RdG(districtFlags + district, flags) && (flags & 9u) == 1;
+	}
+
+	static bool Restricted(const Vector3 &p, Hash model)
+	{
+		const int district = District(p);
+		return (model == joaat_hash("PLAYER_ZERO") && district >= 0) || Blocked(district) || TownAt(p) >= 0;
+	}
+
+	static int LoadDistrict(uint32_t area, uint32_t current)
+	{
+		if (area >= 37 && area <= 39) return 4;
+		if (area >= 57 && area <= 61) return 8;
+		if (area >= 107 && area <= 113) return 12;
+		if ((area >= 114 && area <= 116) || area == 129) return 13;
+		if (area >= 117 && area <= 119) return 14;
+		if (area >= 120 && area <= 125) return 15;
+		if (area == 126 || area == 127) return 16;
+		return current < 17 ? int(current) : -1;
+	}
+
+	static void Select(bool early)
+	{
+		uint32_t preset = 0, region = UINT32_MAX, area = UINT32_MAX, verify = 0;
+		if (!load.captured || load.selecting || count || !RdG(origin + 3, preset) || preset != UINT32_MAX) return;
+		if (!early && !SCRIPT::IS_THREAD_ACTIVE(int(load.thread), FALSE)) return;
+		if (load.death || early) RdG(load.death ? 1310720 + 22 : 1897952 + 41, region);
+		if (!load.death) RdG(40 + 9 + 15, area);
+		int district = early ? LoadDistrict(area, region) : District(load.target);
+		if (district < 0 && load.death && region < 17) district = int(region);
+		const int town = TownLocked(int(area)) ? int(area) : early ? -1 : TownAt(load.target);
+		const bool blocked = Blocked(district);
+		const bool west = district == 4 || district == 8 || (district >= 12 && district <= 16);
+		if (!blocked && town < 0 && !(west && load.model == joaat_hash("PLAYER_ZERO"))) return;
+		if (!RdG(24, verify) || verify != load.thread || !RdG(1572864 + 21, verify) || verify != 14) return;
+		owner = load.thread;
+		if (load.death)
+		{
+			const float xyz[] = { load.target.x, load.target.y, load.target.z };
+			for (int i = 0; i < 3; ++i)
+			{
+				uint32_t bits;
+				memcpy(&bits, xyz + i, sizeof(bits));
+				if (!ChangeField(origin + i, UINT32_MAX, bits)) return Restore();
+			}
+		}
+		if (blocked && !ChangeField(districtFlags + district, 8, 8)) return Restore();
+		if (town >= 0 && !ChangeField(townFlags + town * 11, locked, 0)) return Restore();
+		if (!load.death && west && district != 8 && RdG(1310720 + 22, region) && region == UINT32_MAX)
+			ChangeField(1310720 + 22, UINT32_MAX, uint32_t(district));
+		load.restricted = load.selecting = true;
+	}
+
+	struct LastAlive
+	{
+		Vector3 position;
+		Hash model;
+		DWORD time;
+	};
+	static LastAlive last = {};
+
+	static bool Capture(bool early = true)
+	{
+		uint32_t thread = 0, mode = 0, phase = 0, active = 0, arrest = 0, death = 0;
+		if (!RdG(24, thread) || !thread || thread == UINT32_MAX ||
+			!RdG(1572887 + 12, mode) || mode != UINT32_MAX || !RdG(1572864 + 21, phase))
+		{
+			Restore();
+			return false;
+		}
+		if (thread != load.thread)
+		{
+			Restore();
+			load = {};
+			load.thread = thread;
+			load.pending = true;
+			last = {};
+		}
+		if (phase != 14 || !RdG(1935630 + 4, active) || active != 1)
+		{
+			Restore();
+			load.selecting = false;
+		}
+		const uint32_t previous = load.phase;
+		load.phase = phase;
+		if (phase > 0 && phase <= 14)
+		{
+			if (!RdG(1934266 + 59, arrest) || arrest || phase == 13 || phase == 10 || phase == 11)
+			{
+				Restore();
+				load.pending = load.restricted = load.captured = false;
+				return true;
+			}
+			if (!previous && !load.pending && phase >= 6 && phase != 12)
+			{
+				load.pending = true;
+				load.death = false;
+			}
+			if (!load.death && RdG(1310720 + 7, death) && death == 1)
+			{
+				load = {};
+				load.thread = thread;
+				load.phase = phase;
+				load.death = load.pending = true;
+				if (!early && last.model && GetTickCount() - last.time <= 15000u)
+				{
+					load.model = last.model;
+					load.target = last.position;
+					load.captured = true;
+					load.restricted = Restricted(load.target, load.model);
+				}
+				last = {};
+			}
+		}
+		if (!load.pending) return true;
+		if (!load.death && (!load.captured || (phase == 14 && !load.selecting && previous != 14)))
+		{
+			uint32_t kind = 0, model = 0, init = 0, verify = 0;
+			Vector3 p = {};
+			if (RdG(40, init) && init == 1 && RdG(40 + 9, kind) && (kind == 6 || kind == 0) &&
+				RdG(40 + 39, model) && (model == joaat_hash("PLAYER_ZERO") || model == joaat_hash("PLAYER_THREE")) &&
+				ReadCoord(origin, p.x) && ReadCoord(origin + 1, p.y) && ReadCoord(origin + 2, p.z) &&
+				Valid(p) && RdG(24, verify) && verify == thread)
+			{
+				load.target = p;
+				load.model = model;
+				load.captured = true;
+				if (!early) load.restricted = load.restricted || Restricted(p, model);
+			}
+		}
+		if (phase == 14 && active == 1) Select(early);
+		return true;
+	}
+
+	static SRWLOCK gate = SRWLOCK_INIT;
+	struct Guard
+	{
+		Guard() { AcquireSRWLockExclusive(&gate); }
+		~Guard() { ReleaseSRWLockExclusive(&gate); }
+	};
+
+	static bool watching = false, enabled = false;
+	static DWORD lastFrame = 0;
+
+	static DWORD Poll()
+	{
+		uint32_t phase = 0, death = 0;
+		if (!RdG(1572864 + 21, phase)) return 10;
+		if (load.selecting && !load.death && phase != 14)
+		{
+			Restore();
+			load.selecting = false;
+		}
+		if (phase < 6 || phase > 14 || !RdG(1310720 + 7, death) || death) return 10;
+		Capture(true);
+		return 1;
+	}
+
+	static DWORD WINAPI WatchReload(void *module)
+	{
+		for (;;)
+		{
+			DWORD delay = 100;
+			{
+				Guard guard;
+				const DWORD gap = GetTickCount() - lastFrame;
+				if (!enabled || gap >= 180000u)
+				{
+					if (load.selecting && !load.death)
+					{
+						Restore();
+						load.selecting = false;
+					}
+					watching = false;
+					break;
+				}
+				if (gap >= 150u)
+				{
+					delay = 10;
+#if defined(__clang__) && defined(__MINGW32__)
+					(void)DreamakerSehRun([&] { delay = Poll(); });
+#else
+					delay = Poll();
+#endif
+				}
+			}
+			Sleep(delay);
+		}
+		FreeLibraryAndExitThread(static_cast<HMODULE>(module), 0);
+	}
+
+	static void Watch()
+	{
+		lastFrame = GetTickCount();
+		if (!enabled || watching) return;
+		HMODULE hold = nullptr;
+		if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(g_hModule), &hold)) return;
+		const HANDLE worker = CreateThread(nullptr, 0, WatchReload, hold, 0, nullptr);
+		if (!worker)
+		{
+			FreeLibrary(hold);
+			return;
+		}
+		watching = true;
+		CloseHandle(worker);
+	}
+
+	static bool opening = false;
+	static char bandanaScript[] = "bandana";
+	static struct
+	{
+		DWORD checking, started, attempt, mismatch, synced, exitAt, leavePose;
+		unsigned attempts;
+		bool protecting, requested, autoLower;
+	} equip = {};
+
+	static void ResetEquip()
+	{
+		if (equip.requested) SCRIPT::SET_SCRIPT_AS_NO_LONGER_NEEDED(bandanaScript);
+		equip = {};
+	}
+
+	static void Begin()
+	{
+		Guard guard;
+		ResetEquip();
+		opening = g_clear_All_Bounties_and_Lockdown_Areas == 1;
+	}
+
+	static bool Finish()
+	{
+		ResetEquip();
+		opening = false;
+		load.pending = load.restricted = load.death = load.captured = false;
+		return false;
+	}
+
+	static Hash RaiseAction(Ped ped)
+	{
+		using namespace FunctionalBandana;
+		constexpr Hash unarmed = joaat_hash("WEAPON_UNARMED");
+		Hash weapon = unarmed;
+		if (!WEAPON::GET_CURRENT_PED_WEAPON(ped, &weapon, TRUE, 0, FALSE) ||
+			!weapon || weapon == unarmed || weapon == joaat_hash("WEAPON_KIT_BINOCULARS") ||
+			weapon == joaat_hash("WEAPON_LASSO") || WEAPON::_0xC4DEC3CA8C365A5D(weapon))
+			return Gesture(Hand::Right, true);
+		if (!PED::IS_PED_ON_MOUNT(ped) && !PED::IS_PED_IN_ANY_VEHICLE(ped, FALSE) &&
+			WEAPON::_0x0556E9D2ECF39D01(weapon)) return Gesture(Hand::Both, true);
+		return Gesture(Hand::Left, true);
+	}
+
+	static bool Equip(Ped ped, DWORD now)
+	{
+		using namespace FunctionalBandana;
+		const bool interacting = AI::_0xEC7E480FF8BD0BED(ped);
+		const Hash action = interacting ? AI::_0x6AA3DCA2C6F5EB6D(ped) : 0;
+		const bool arriving = opening && !load.death && !equip.attempts && load.phase == 15;
+		const bool lowering = action && (action == Gesture(Hand::Right, false) ||
+			action == Gesture(Hand::Left, false) || action == Gesture(Hand::Both, false));
+		if (lowering)
+		{
+			if (!arriving && !equip.autoLower) return Finish();
+			equip.autoLower = true;
+			equip.synced = equip.mismatch = 0;
+		}
+		const bool changing = SCRIPT::_GET_NUMBER_OF_INSTANCES_OF_SCRIPT_WITH_NAME_HASH(joaat_hash("bandana")) != 0;
+		if (!equip.started) equip.started = now;
+		if (now - equip.started >= 15000u && !changing && (!interacting || AI::_0x804425C4BBD00883(ped) != item))
+			return Finish();
+		if (interacting || changing)
+		{
+			if (equip.attempts) equip.attempt = now;
+			return true;
+		}
+		if (!Ready(ped)) return true;
+
+		uint32_t busy = 0;
+		if (arriving || equip.autoLower)
+		{
+			if (RdG(1946054 + 2793, busy) && busy) return true;
+			equip.autoLower = false;
+		}
+		const bool worn = StillWorn(0);
+		const Hash face = Position(ped);
+		if (arriving && !worn && !PED::IS_PED_ON_MOUNT(ped) && !PED::IS_PED_IN_ANY_VEHICLE(ped, FALSE) &&
+			SCRIPT::_GET_NUMBER_OF_INSTANCES_OF_SCRIPT_WITH_NAME_HASH(joaat_hash("respawn_dump_body")) > 0)
+		{
+			if (!equip.leavePose)
+			{
+				equip.leavePose = now;
+				if (PLAYER::IS_PLAYER_CONTROL_ON(PLAYER::PLAYER_ID()) &&
+					!CONTROLS::GET_CONTROL_NORMAL(0, joaat_hash("INPUT_MOVE_LR")) &&
+					!CONTROLS::GET_CONTROL_NORMAL(0, joaat_hash("INPUT_MOVE_UD")))
+					CONTROLS::_SET_CONTROL_NORMAL(0, joaat_hash("INPUT_MOVE_UD"), -0.25f);
+			}
+			if (now - equip.leavePose < 5000u) return true;
+		}
+		if (face == raised && worn)
+		{
+			equip.mismatch = 0;
+			if (arriving && now - equip.started < 2000u) return true;
+			if (!equip.synced) equip.synced = now;
+			return now - equip.synced < 900u ? true : Finish();
+		}
+		if (equip.synced && !worn && !arriving) return Finish();
+		equip.synced = 0;
+		if (worn)
+		{
+			if (!equip.mismatch) equip.mismatch = now;
+			if (now - equip.mismatch >= 600u)
+			{
+				SetPosition(ped, raised, face == lowered);
+				equip.mismatch = now;
+			}
+			return true;
+		}
+		equip.mismatch = 0;
+		if (equip.attempts && now - equip.attempt < 2200u) return true;
+		if (equip.attempts >= 2 || (equip.attempts && face == raised))
+		{
+			if (!RdG(1946054 + 2793, busy) || busy) return true;
+			if (!equip.requested)
+			{
+				SCRIPT::REQUEST_SCRIPT(bandanaScript);
+				equip.requested = true;
+			}
+			if (SCRIPT::HAS_SCRIPT_LOADED(bandanaScript))
+			{
+				uint64_t args[5] = { uint32_t(ped), 0, item, 1, 0 };
+				SYSTEM::START_NEW_SCRIPT_WITH_ARGS(bandanaScript, reinterpret_cast<Any *>(args), 5, 1024);
+				equip.attempt = now;
+				SCRIPT::SET_SCRIPT_AS_NO_LONGER_NEEDED(bandanaScript);
+				equip.requested = false;
+			}
+			return true;
+		}
+		if (PED::IS_PED_USING_ANY_SCENARIO(ped) && !equip.exitAt && !equip.attempts)
+		{
+			equip.exitAt = now;
+			AI::CLEAR_PED_TASKS(ped, FALSE, FALSE);
+			return true;
+		}
+		if (equip.exitAt && (now - equip.exitAt < 350u ||
+			(PED::IS_PED_USING_ANY_SCENARIO(ped) && now - equip.exitAt < 3000u))) return true;
+		equip.attempt = now;
+		++equip.attempts;
+		AI::_0xAE72E7DF013AAA61(ped, item, RaiseAction(ped), 1, 0, -1.0f);
+		return true;
+	}
+
+	static bool Tick(Ped ped, bool ready, bool &newStory)
+	{
+		static const bool supported = NoAutosaveAlert::Supported(GetModuleHandleW(nullptr));
+		static uint32_t current = 0;
+		if (!supported) return false;
+		Guard guard;
+		enabled = g_clear_All_Bounties_and_Lockdown_Areas == 1 &&
+			!NETWORK::NETWORK_IS_SESSION_ACTIVE() && !NETWORK::NETWORK_IS_GAME_IN_PROGRESS();
+		Watch();
+		if (!enabled)
+		{
+			Restore();
+			last = {};
+			if (opening && g_clear_All_Bounties_and_Lockdown_Areas == 1) return false;
+			return Finish();
+		}
+		const bool captured = Capture(false);
+		const bool live = captured && SCRIPT::IS_THREAD_ACTIVE(int(load.thread), FALSE);
+		if (live && current != load.thread)
+		{
+			current = load.thread;
+			newStory = true;
+			if (!opening) ResetEquip();
+		}
+		if (!live && !opening && !equip.protecting) return false;
+		const Player player = PLAYER::PLAYER_ID();
+		const bool exists = ped && ENTITY::DOES_ENTITY_EXIST(ped);
+		const bool dead = PLAYER::IS_PLAYER_DEAD(player) || (exists && ENTITY::IS_ENTITY_DEAD(ped));
+		const bool pending = opening || load.pending || equip.protecting;
+		if (pending && captured && load.pending && load.captured && !load.restricted)
+			load.restricted = Restricted(load.target, load.model);
+		const bool saved = captured && load.pending && load.restricted;
+		if (!exists || dead) return saved || equip.protecting;
+		const Hash model = ENTITY::GET_ENTITY_MODEL(ped);
+		const bool protagonist = model == joaat_hash("PLAYER_ZERO") || model == joaat_hash("PLAYER_THREE");
+		const Vector3 here = ENTITY::GET_ENTITY_COORDS(ped, TRUE, FALSE);
+		const bool valid = protagonist && Valid(here);
+		if (pending && valid && !equip.protecting && Restricted(here, model)) equip.protecting = true;
+		const bool protectedNow = saved || equip.protecting;
+		uint32_t state = 0;
+		const bool spawning = captured && load.phase && (load.phase != 15 || !RdG(1935630, state) || (state & (1u << 12)));
+		if ((!opening && spawning) || DLC2::GET_IS_LOADING_SCREEN_ACTIVE() || UI::IS_PAUSE_MENU_ACTIVE() ||
+			PLAYER::IS_PLAYER_TELEPORT_ACTIVE() || !ready) return protectedNow;
+		if (pending && !CAM::IS_SCREEN_FADED_IN()) return protectedNow;
+		if (pending && !PLAYER::IS_PLAYER_CONTROL_ON(player))
+		{
+			if (!opening || !valid || !protectedNow || spawning || !PED::IS_PED_USING_ANY_SCENARIO(ped)) return protectedNow;
+		}
+		if (opening && !valid) return protectedNow;
+		const bool mission = GAMEPLAY::GET_MISSION_FLAG();
+		const DWORD now = GetTickCount();
+		if (opening && mission && !equip.started)
+		{
+			if (!equip.checking) equip.checking = now;
+			if (now - equip.checking < 5000u) return spawning && protectedNow;
+		}
+		if (!valid || mission || PLAYER::IS_PLAYER_BEING_ARRESTED(player, TRUE))
+		{
+			last = {};
+			return Finish();
+		}
+		if (!spawning && (!last.model || now - last.time >= 100u)) last = { here, model, now };
+		if (!pending) return false;
+		if (!opening && load.captured && model != load.model) return Finish();
+		if (opening && !equip.started)
+		{
+			uint32_t arrest = 0;
+			if (RdG(1934266 + 59, arrest) && arrest) return Finish();
+			if (!Restricted(here, model) && !(saved && load.model == model))
+			{
+				equip.protecting = false;
+				if (!equip.checking) equip.checking = now;
+				return now - equip.checking < 2500u ? false : Finish();
+			}
+		}
+		if (!protectedNow) return Finish();
+		equip.protecting = true;
+		return Equip(ped, DWORD(GAMEPLAY::GET_GAME_TIMER()));
+	}
+}
+
 static const DWORD kMaskItemHashes[] = {
 	0x4a9da893u, 0xe563cbf2u, 0x656a8ed4u, 0x446654cbu, 0xdc928ffcu,
 	0xe33f3da1u, 0x29f2d782u, 0xf0ac3045u, 0xa9257e62u, 0x3ecf4b14u,
@@ -9737,6 +10288,7 @@ static bool IsFaceCovered(Ped ped)
 			Any out1[16] = {}, out2[16] = {};
 			Any shopItemHash = PED::_0x77BA37622E22023B(ped, i, FALSE, out1, out2);
 			if (shopItemHash == 0) continue;
+			if (shopItemHash == FunctionalBandana::item && out2[0] == FunctionalBandana::raised) return true;
 			for (size_t j = 0; j < sizeof(kMaskItemHashes) / sizeof(kMaskItemHashes[0]); j++)
 				if ((DWORD)shopItemHash == kMaskItemHashes[j]) return true;
 		}
@@ -9747,15 +10299,21 @@ static bool IsFaceCovered(Ped ped)
 // ------------------------------------------------------------
 // Blanket Remover
 // ------------------------------------------------------------
-static const DWORD kBlanketBugSaddleHashes[] = {
-//	0xD225CCA0, // Boar Mother Hubbard Saddle
-//	0xB5802A5F, // Alligator Ranch Cutter Saddle
-	0xDE5A2905, // Bear Dakota Saddle
-//	0x2BEA8ED4, // Beaver Roping Saddle
-//	0xC76C46D9, // Panther Trail Saddle
-//	0x353FC03C, // Cougar McClelland Saddle
-	0x7D795D72, // Rattlesnake Vaquero Saddle
-	0xAD4A6355, // Nuevo Paraiso Saddle
+struct SaddleBlanket
+{
+	DWORD saddle;
+	DWORD blanket;
+};
+
+static constexpr SaddleBlanket kSaddleBlankets[] = {
+	{ 0xD225CCA0, 0xFDF4250B }, // Boar Mother Hubbard Saddle
+	{ 0xB5802A5F, 0x0FAE487F }, // Alligator Ranch Cutter Saddle
+	{ 0xDE5A2905, 0 }, // Bear Dakota Saddle
+	{ 0x2BEA8ED4, 0x2286EE30 }, // Beaver Roping Saddle
+	{ 0xC76C46D9, 0x41D52CD8 }, // Panther Trail Saddle
+	{ 0x353FC03C, 0xC4C732B2 }, // Cougar McClelland Saddle
+	{ 0x7D795D72, 0 }, // Rattlesnake Vaquero Saddle
+	{ 0xAD4A6355, 0 }, // Nuevo Paraiso Saddle
 };
 
 static const DWORD kHorseBlanketHashes[] = {
@@ -9773,13 +10331,6 @@ static const DWORD kHorseBlanketHashes[] = {
 	0xEBB4B70D, 0xEC040C89, 0xED0190A3, 0xEDCB3D78, 0xF506CA32,
 	0xF6484C84, 0xFA1153C6, 0xFDC3D6D3, 0xFDF4250B, 0xFFB1DE72,
 };
-
-static bool IsBlanketBugSaddle(DWORD hash)
-{
-	for (size_t i = 0; i < sizeof(kBlanketBugSaddleHashes) / sizeof(kBlanketBugSaddleHashes[0]); i++)
-		if (kBlanketBugSaddleHashes[i] == hash) return true;
-	return false;
-}
 
 static bool IsHorseBlanketComponent(DWORD hash)
 {
@@ -9802,39 +10353,62 @@ static bool IsBlanketComponent(DWORD component, DWORD blanketCategory, int metaP
 	return false;
 }
 
-static bool GetMountedTack(Ped horse, DWORD &blanketOut)
+static bool GetBlanketChange(Ped horse, DWORD &removeItem, DWORD &addItem)
 {
-	blanketOut = 0;
-	if (horse == 0 || !ENTITY::DOES_ENTITY_EXIST(horse) || !PED::_0xA0BC8FAED8CFEB3C(horse)) return false;
+	if (!PED::_0xA0BC8FAED8CFEB3C(horse)) return false;
+	const int count = (int)PED::_0x90403E8107B60E81(horse);
+	if (count <= 0 || count >= 256) return false;
 
-	int metaPedType = invoke<int>(0xEC9A1261BF0CE510ull, horse);
-	DWORD blanketCategory = BlanketRemover_GetBlanketCategory(metaPedType);
-
-	int numComponents = (int)PED::_0x90403E8107B60E81(horse);
-	if (numComponents <= 0 || numComponents >= 256) return false;
-
-	bool buggySaddle = false;
-	for (int i = 0; i < numComponents; i++)
+	const SaddleBlanket *rule = nullptr;
+	DWORD items[256];
+	for (int i = 0; i < count; ++i)
 	{
-		Any out1 = 0, out2 = 0;
-		DWORD component = (DWORD)PED::_0x77BA37622E22023B(horse, i, FALSE, &out1, &out2);
-		if (component == 0) continue;
-		if (IsBlanketBugSaddle(component)) buggySaddle = true;
-		else if (IsBlanketComponent(component, blanketCategory, metaPedType)) blanketOut = component;
+		alignas(8) Any status[16] = {}, state[16] = {};
+		items[i] = PED::_0x77BA37622E22023B(horse, i, FALSE, status, state);
+		for (const auto &pair : kSaddleBlankets)
+		{
+			if (items[i] != pair.saddle) continue;
+			if (rule && rule != &pair) return false;
+			rule = &pair;
+			break;
+		}
 	}
-	return buggySaddle;
+	if (!rule) return false;
+
+	const int metaPedType = invoke<int>(0xEC9A1261BF0CE510ull, horse);
+	const DWORD category = BlanketRemover_GetBlanketCategory(metaPedType);
+	removeItem = 0;
+	addItem = rule->blanket;
+	for (int i = 0; i < count; ++i)
+	{
+		const DWORD item = items[i];
+		if (!item || item == 0xFFFFFFFFu || item == rule->saddle) continue;
+		if (item == rule->blanket) addItem = 0;
+		else if (IsBlanketComponent(item, category, metaPedType)) removeItem = item;
+	}
+	return removeItem || addItem;
 }
 
-static void BlanketRemover_Tick()
+static void BlanketRemover_Tick(StableShopFrame &stable)
 {
 	if (!g_blanketRemover || DLC2::GET_IS_LOADING_SCREEN_ACTIVE() ||
 		NETWORK::NETWORK_IS_SESSION_ACTIVE() || NETWORK::NETWORK_IS_GAME_IN_PROGRESS()) return;
+	static DWORD lastCheck = 0;
+	const DWORD now = GetTickCount();
+	if (now - lastCheck < 100u) return;
+	lastCheck = now;
+	if (stable.Active())
+	{
+		const uint32_t entry = SelectedShopEntry();
+		if (!entry) return;
+		const uint32_t type = (uint32_t)DbReadInt(entry, "uiItemType");
+		if (type != joaat_hash("GSUI_MENU_OPTION") && type != joaat_hash("GSUI_STABLE_SLOT")) return;
+	}
 	const Ped player = PLAYER::PLAYER_PED_ID();
 	if (!ENTITY::DOES_ENTITY_EXIST(player)) return;
 
-	struct LastRemoval { Ped horse; DWORD blanket, time; };
-	static LastRemoval last[kSlots + 1] = {};
-	const DWORD now = GetTickCount();
+	struct LastChange { Ped horse; DWORD removed, added, time; };
+	static LastChange last[kSlots + 1] = {};
 	const auto id = PLAYER::PLAYER_ID();
 	const Ped saddle = invoke<Ped>(0xB48050D326E9A2F3ull, id);
 	const Ped temporary = invoke<Ped>(0xD3F7445CEA2E5035ull, id);
@@ -9855,15 +10429,17 @@ static void BlanketRemover_Tick()
 		const Ped rider = invoke<Ped>(0xB676EFDA03DADA52ull, horse, FALSE);
 		if (rider && rider != player) continue;
 
-		DWORD blanket = 0;
-		if (!GetMountedTack(horse, blanket) || !blanket) continue;
 		seen[i] = horse;
+		DWORD removeItem = 0, addItem = 0;
+		if (!GetBlanketChange(horse, removeItem, addItem)) continue;
 		auto &previous = last[i];
-		if (previous.horse == horse && previous.blanket == blanket && now - previous.time < 1000u) continue;
+		if (previous.horse == horse && previous.removed == removeItem &&
+			previous.added == addItem && now - previous.time < 1000u) continue;
 		if (i && ReadHorseGuid(i - 1, inventory) == HorseGuid{}) continue;
-		previous = {horse, blanket, now};
-		invoke<Void>(0x0D7FFA1B2F69ED82ull, horse, blanket, 0, FALSE);
-		invoke<Void>(0xCC8CA3E88256E58Full, horse, false, true, true, false, false);
+		previous = {horse, removeItem, addItem, now};
+		if (removeItem) invoke<Void>(0x0D7FFA1B2F69ED82ull, horse, removeItem, 0, FALSE);
+		if (addItem) PED::_0xD3A7B003ED343FD9(horse, addItem, FALSE, FALSE, FALSE);
+		PED::_0xCC8CA3E88256E58F(horse, FALSE, TRUE, TRUE, FALSE, FALSE);
 	}
 }
 
@@ -10063,9 +10639,10 @@ void MenuBase::OnDraw()
 	else if (page.selected >= page.first + visible) page.first = page.selected - visible + 1;
 
 	const float w = layout.width, left = F2Menu::right - w, mid = left + w * 0.5f;
-	const float top = layout.horses ? F2Menu::listTop : 0.18f;
-	F2Menu::Backdrop(left, 0.026f, w, 0.95f);
-	F2Menu::Banner(left, 0.050f, w, m_title, layout.horses);
+	const float cashClearance = layout.horses ? 0.0f : 0.060f;
+	const float top = layout.horses ? F2Menu::listTop : 0.18f + cashClearance;
+	F2Menu::Backdrop(left, 0.026f + cashClearance, w, 0.95f - cashClearance);
+	F2Menu::Banner(left, 0.050f + cashClearance, w, m_title, layout.horses);
 	if (HasTabs()) F2Menu::Tabs(mid, m_tab ? m_braithwaiteTab : layout.subtitle, m_tab);
 	else if (layout.horses)
 		F2Menu::Label(mid, 0.175f, layout.subtitle, F2Menu::Fit(layout.subtitle, w - 0.02f, 0.345f), F2Menu::white, true, true);
@@ -10127,6 +10704,35 @@ namespace OutfitOptions
 	constexpr OutfitOption NuevoParaiso = YES;
 	constexpr OutfitOption LegendOfTheEast = NO;
 	constexpr DWORD NuevoParaisoSaddle = 0xAD4A6355;
+
+	constexpr int kCheatWords = 40 + 12000;
+	constexpr int kVanityWord = kCheatWords + 2;
+	constexpr uint32_t kVanityMask = 0xFFFF0000u;
+	constexpr uint32_t kVanityStamp = 0x564E0000u;
+
+	static bool ReadVanityWord(uint32_t &word)
+	{
+		uint32_t count;
+		return RdG(kCheatWords, count) && count == 2 && RdG(kVanityWord, word);
+	}
+
+	static bool HasVanity()
+	{
+		uint32_t word;
+		return ReadVanityWord(word) && (word & kVanityMask) == kVanityStamp;
+	}
+
+	static bool RecordVanity()
+	{
+		uint32_t hero, word;
+		if (DLC2::GET_IS_LOADING_SCREEN_ACTIVE() || NETWORK::NETWORK_IS_SESSION_ACTIVE() ||
+			NETWORK::NETWORK_IS_GAME_IN_PROGRESS() || !RdG(40 + 39, hero) ||
+			(hero != joaat_hash("player_zero") && hero != joaat_hash("player_three")) ||
+			!ReadVanityWord(word)) return false;
+		if ((word & kVanityMask) == kVanityStamp) return true;
+		if (word & kVanityMask) return false;
+		return WrG(kVanityWord, word | kVanityStamp) && HasVanity();
+	}
 }
 
 static bool UnlockAllOutfits()
@@ -10146,7 +10752,8 @@ static bool UnlockAllOutfits()
 	if (!ITEMS::_0x886DFD3E185C8A89(1, characterGuid, wardrobeHash, slotWardrobe, wardrobeGuid))
 		return false;
 
-	int added = 0;
+	if (NuevoParaiso == YES && !RecordVanity()) return false;
+
 	auto grant = [&](DWORD hash, Any *parent, DWORD slot, bool equip)
 	{
 		if (!slot || slot == 0xFFFFFFFF) return;
@@ -10161,7 +10768,6 @@ static bool UnlockAllOutfits()
 		Any itemGuid[104] = {};
 		if (!ITEMS::_0xCB5D11F9508A928D(1, itemGuid, parent, hash, slot, 1, addReasonHash)) return;
 		if (equip) ITEMS::_0x734311E2852760D0(1, itemGuid, TRUE);
-		++added;
 	};
 
 	std::unordered_set<DWORD> processed;
@@ -10227,7 +10833,7 @@ static bool UnlockAllOutfits()
 	}
 
 	ITEMS::_0x9B4E793B1CB6550A();
-	return added > 0;
+	return true;
 }
 
 namespace StoryHorseRename
@@ -13127,14 +13733,24 @@ namespace MangyBackup
 
 	static DWORD WINAPI EarlyStart(void *module)
 	{
-		if (GetPrivateProfileIntA("Config", "Horse_Mangy_Backup", 0, GetIniPath().c_str()) == 1 &&
-			NoAutosaveAlert::Supported(GetModuleHandleW(nullptr)))
+		const string ini = GetIniPath();
+		const bool backup = GetPrivateProfileIntA("Config", "Horse_Mangy_Backup", 0, ini.c_str()) == 1;
+		const bool lockdown = GetPrivateProfileIntA("Config", "Clear_All_Bounties_and_Lockdown_Areas", 0, ini.c_str()) == 1;
+		if ((backup || lockdown) && NoAutosaveAlert::Supported(GetModuleHandleW(nullptr)))
 		{
 			for (unsigned attempt = 0; attempt < 30000; ++attempt)
 			{
 				AcquireSRWLockExclusive(&startupLock);
 				const bool stop = scriptStarted;
-				if (!stop)
+				if (!stop && lockdown)
+				{
+#if defined(__clang__) && defined(__MINGW32__)
+					(void)DreamakerSehRun([] { LockdownReturn::Capture(); });
+#else
+					LockdownReturn::Capture();
+#endif
+				}
+				if (!stop && backup)
 				{
 					if (!attempt)
 					{
@@ -13149,7 +13765,9 @@ namespace MangyBackup
 					Update(true);
 #endif
 				}
-				const DWORD delay = stop || selected < 0 || vacant ? 10u : 25u;
+				if (!stop && lockdown && attempt == 29999) LockdownReturn::Restore();
+				const bool choosing = !stop && lockdown && LockdownReturn::load.phase >= 6 && LockdownReturn::load.phase <= 14;
+				const DWORD delay = choosing ? 1u : backup && (stop || selected < 0 || vacant) ? 10u : 25u;
 				ReleaseSRWLockExclusive(&startupLock);
 				if (stop) break;
 				Sleep(delay);
@@ -13898,7 +14516,7 @@ namespace StableUnlocker
 	static constexpr uint32_t kScript = joaat_hash("shop_horse_shop_sp");
 	static constexpr uint32_t kStockScript = joaat_hash("short_update");
 	static constexpr uint32_t kStock = joaat_hash("ST_HORSE_SHOP");
-	static constexpr bool showOwnedSaddle = OutfitOptions::NuevoParaiso == OutfitOptions::YES;
+	static constexpr bool gateNuevoSaddle = OutfitOptions::NuevoParaiso == OutfitOptions::YES;
 	static constexpr uint32_t kHorse = joaat_hash("HORSE");
 	static constexpr uint32_t kMissionComplete = joaat_hash("INV_REQ_TYPE_MISSION_COMPLETE");
 	static constexpr uint32_t kMissionRunning = joaat_hash("INV_REQ_TYPE_MISSION_RUNNING");
@@ -13914,6 +14532,7 @@ namespace StableUnlocker
 		scrNativeHandler *table = nullptr;
 		scrNativeHandler *incompatible = nullptr;
 		ShopScript::PriceHook pricing;
+		vector<scrNativeHandler *> stockSlots;
 		vector<scrNativeHandler *> requirementSlots;
 		vector<scrNativeHandler *> costSlots;
 		bool active = false;
@@ -14223,6 +14842,19 @@ namespace StableUnlocker
 			cash->amount = (cash->amount & 0xFFFFFFFF00000000ull) | static_cast<uint32_t>(amount * 2);
 	}
 
+	template<uint32_t Script>
+	static void StockItem(scrNativeCallContext *ctx)
+	{
+		if (gateNuevoSaddle && ScriptState<Script>().active && ctx->m_ArgCount == 3 &&
+			ctx->m_Args && ctx->m_ReturnValue && ctx->GetArg<uint32_t>(0) == kStock &&
+			ctx->GetArg<uint32_t>(1) == OutfitOptions::NuevoParaisoSaddle && !OutfitOptions::HasVanity())
+		{
+			*static_cast<uint32_t *>(ctx->m_ReturnValue) = FALSE;
+			return;
+		}
+		s_inventoryItem(ctx);
+	}
+
 	static bool IsBonusEditionRule(uint32_t item, uint32_t type)
 	{
 		if (item == kBonusArdennes) return type == joaat_hash("INV_REQ_GAME_EDITION_PREORDER");
@@ -14245,11 +14877,12 @@ namespace StableUnlocker
 
 		const auto type = static_cast<uint32_t>(rule[0]);
 		const auto target = static_cast<uint32_t>(rule[1]);
-		if (showOwnedSaddle && stock == kStock && item == OutfitOptions::NuevoParaisoSaddle &&
-			type == joaat_hash("INV_REQ_GAME_EDITION_ULTIMATE") && target == 0x614094ED)
+		if (gateNuevoSaddle && stock == kStock && item == OutfitOptions::NuevoParaisoSaddle &&
+			target == 0x614094ED && (type == joaat_hash("INV_REQ_GAME_EDITION_ULTIMATE") ||
+				type == joaat_hash("INV_REQ_GAME_EDITION_SPECIAL")))
 		{
-			rule[0] = 0x54359C42;
-			rule[1] = item;
+			rule[0] = OutfitOptions::HasVanity() ? kStoryMode : joaat_hash("INV_REQ_TYPE_PLAYER_HAS_ITEM");
+			rule[1] = 0;
 			return;
 		}
 		if (!g_stableUnlocker || IsDonorItem(item)) return;
@@ -14294,10 +14927,12 @@ namespace StableUnlocker
 	{
 		script.active = false;
 		const bool live = liveTable && liveTable == script.table;
-		if (live && (!RestoreSlots(script.requirementSlots, FillRequirement<Script>, s_requirement) ||
+		if (live && (!RestoreSlots(script.stockSlots, StockItem<Script>, s_inventoryItem) ||
+			!RestoreSlots(script.requirementSlots, FillRequirement<Script>, s_requirement) ||
 			!RestoreSlots(script.costSlots, FillCashCost<Script>, s_cashCost)))
 			return false;
 		if (Script != kStockScript && !script.pricing.Restore(live, RoundHorsePrice<Script>)) return false;
+		script.stockSlots.clear();
 		script.requirementSlots.clear();
 		script.costSlots.clear();
 		script.table = nullptr;
@@ -14333,7 +14968,16 @@ namespace StableUnlocker
 		const bool useCashHook = priceHooks && !script.pricing.s_price.address;
 		for (size_t i = 0; i < entries.size(); ++i)
 		{
-			if (entries[i] == s_requirement)
+			if (gateNuevoSaddle && s_inventoryItem && entries[i] == s_inventoryItem)
+			{
+				if (!ShopScript::ExchangeSlot(&table[i], s_inventoryItem, StockItem<Script>))
+				{
+					Restore<Script>(script, table);
+					return false;
+				}
+				script.stockSlots.push_back(&table[i]);
+			}
+			else if (entries[i] == s_requirement)
 			{
 				if (!ShopScript::ExchangeSlot(&table[i], s_requirement, FillRequirement<Script>))
 				{
@@ -14379,7 +15023,7 @@ namespace StableUnlocker
 
 	static void Tick()
 	{
-		const bool needed = g_stableUnlocker || showOwnedSaddle;
+		const bool needed = g_stableUnlocker || gateNuevoSaddle;
 		if (!needed && !s_shop.table && !s_alternateShop.table && !s_stock.table)
 		{
 			s_shop.incompatible = nullptr;
@@ -14830,57 +15474,257 @@ namespace WorldMarkers
 		}
 	}
 
-	namespace TreasurePins
+	namespace CollectionPins
 	{
-		struct Trail
-		{
-			const char *label, *fallback;
-			Hash reward;
-			int count;
-			Hash maps[4];
-			Clue points[5];
+		using Find = MarkerEntry::Find;
+		static constexpr Hash lockedCards = joaat_hash("CIG_CARDS_LOCKED");
+		struct Card { Hash id, item; Clue point; Hash group; };
+		static constexpr Card cards[] = {
+			{0xD6931DD1u, 0x3C902D6Du, {-240.3196f, 819.2515f, 122.735f}, 0},
+			{0x695AF668u, 0x62B8F9BEu, {-15.990334f, 1232.4862f, 173.3893f}, 0xDC55005Fu},
+			{0x2378F558u, 0x54C45DD5u, {-423.9328f, 1733.049f, 216.595f}, 0},
+			{0x75CC390Bu, 0xFF91B371u, {2557.743f, 768.0f, 78.261f}, 0},
+			{0x295FD097u, 0xF04814DEu, {1289.4086f, -1295.7235f, 81.698f}, 0},
+			{0xA33D8F7Cu, 0x1ADD6A08u, {1588.5717f, 2195.5583f, 323.858f}, 0},
+			{0x14F3D0E5u, 0x0D66CF1Bu, {-3648.004f, -2632.5857f, -13.850948f}, 0},
+			{0x91377FF2u, 0xBC71AD2Eu, {-724.1599f, -1254.8683f, 44.732f}, lockedCards},
+			{0x9816ED56u, 0xA9028650u, {-5422.9966f, -2972.8877f, 12.277999f}, 0},
+			{0x2D7D2AE9u, 0xFA56FC85u, {2497.087f, -421.6299f, 44.185f}, 0},
+			{0xF4454B5Eu, 0xE8A75926u, {2701.9807f, -1060.2524f, 47.780746f}, 0},
+			{0x2D893339u, 0x1FB24793u, {-2175.7422f, 715.5305f, 122.66003f}, 0},
+			{0x2464D03Au, 0xC3E29916u, {1042.6864f, -1826.4219f, 47.580334f}, 0},
+			{0x601CCED6u, 0x24B9DAC7u, {-1819.0607f, -371.55676f, 165.94708f}, lockedCards},
+			{0x42607646u, 0x34007954u, {1464.4905f, 813.32635f, 100.37286f}, 0},
+			{0xEBFC5CC3u, 0x023615C0u, {-804.1473f, -1497.7615f, 62.936203f}, 0},
+			{0xE204F27Cu, 0x0F7DB04Fu, {2919.614f, 1379.0331f, 56.01168f}, 0},
+			{0x0ADB94EFu, 0x5DCB4CE9u, {-972.6717f, -1266.055f, 52.136f}, 0},
+			{0xBA7A375Du, 0x6D07EB62u, {2827.831f, 279.805f, 50.85f}, 0},
+			{0x8B6162D7u, 0x3B5187F6u, {2838.6401f, -1249.7817f, 47.358112f}, 0},
+			{0x23A4FFB4u, 0x48932279u, {2311.7612f, -330.62973f, 44.168583f}, 0},
+			{0x339A6255u, 0xA4CEEFC4u, {-384.033f, 919.4535f, 117.95345f}, 0},
+			{0xE927C226u, 0x23366C8Du, {1123.1641f, 489.29968f, 96.753555f}, 0},
+			{0xB31801DCu, 0x16A85371u, {2607.845f, -1035.577f, 44.576f}, 0},
+			{0xC2AB34BBu, 0x3177BE9Au, {1833.3877f, -1423.4885f, 43.59935f}, 0},
+			{0xB595E3BEu, 0x8127DDF9u, {2764.8816f, -1393.2405f, 46.083f}, 0},
+			{0x6A55F51Cu, 0x0515E5D7u, {-833.24646f, -1285.8499f, 53.745365f}, 0},
+			{0x8D12AB19u, 0xD2BA0120u, {-3740.4695f, -2587.8223f, -14.205f}, 0},
+			{0xC70ABC5Fu, 0xE8802CACu, {-321.97446f, -331.33582f, 101.453f}, 0},
+			{0x6E6DCB9Du, 0x381E4BE7u, {-3551.8274f, -3009.5378f, 11.598259f}, lockedCards},
+			{0xD7FF4616u, 0x97968AD6u, {2466.0925f, 276.8906f, 78.515f}, 0},
+			{0x5DD159F3u, 0xAD68B67Au, {-331.8681f, -365.9198f, 87.85f}, 0},
+			{0x9D8EBF92u, 0xFD27D5FFu, {-181.8507f, 632.6164f, 113.885f}, 0},
+			{0x01F6BAE4u, 0x70252A1Bu, {1452.957f, 288.1868f, 103.55f}, 0},
+			{0xDDA54C64u, 0x7C26421Du, {1302.1187f, -1212.3994f, 80.185f}, 0},
+			{0x3FE059D4u, 0x2AE69F9Fu, {2847.1482f, 1373.5847f, 68.75571f}, 0},
+			{0x123D9B9Au, 0x9BAB6FD3u, {777.168f, 842.64636f, 118.90887f}, 0},
+			{0xE8FE3DEFu, 0x84E64249u, {2452.7122f, 2096.16f, 173.75177f}, 0},
+			{0x55E87015u, 0x38EFAA5Du, {2472.7568f, 1998.7056f, 167.84277f}, 0},
+			{0xD88A054Cu, 0x2B320EE2u, {2747.856f, 1321.1814f, 69.72014f}, 0},
+			{0xA8F40117u, 0x6273FD65u, {499.17267f, 626.8838f, 111.483f}, 0},
+			{0x00CADA37u, 0x4BFCD077u, {-830.2917f, -1348.689f, 43.413f}, 0},
+			{0xAE4B8B08u, 0xE54C8314u, {-2224.341f, 739.2531f, 127.805f}, 0},
+			{0x1B70C8A7u, 0x57A4E7C3u, {-1384.2484f, 1154.2568f, 224.82434f}, 0},
+			{0x16C21D1Du, 0x08EA4A4Fu, {2950.05f, 569.9252f, 44.506f}, 0},
+			{0xCD2E92B1u, 0x0AD60BB8u, {2734.3484f, -1222.1803f, 49.463f}, lockedCards},
+			{0xE76318C8u, 0x180D2626u, {-254.17534f, 639.5365f, 117.74441f}, 0},
+			{0x8F98F176u, 0x264BC2A3u, {573.1738f, 1689.496f, 187.438f}, 0},
+			{0xBCD42949u, 0x30A4B1D8u, {2261.3071f, -762.9205f, 43.36f}, 0},
+			{0x1476CF31u, 0x425F554Du, {2714.77f, 711.4367f, 78.485f}, 0},
+			{0xC66D6659u, 0x9A51852Cu, {2731.027f, -1183.4358f, 52.96f}, 0},
+			{0xB6D7FA0Fu, 0xB3E4B852u, {2372.8503f, -863.50336f, 43.021f}, 0},
+			{0x4360E025u, 0x790CC2A3u, {2366.793f, -863.6158f, 41.581f}, 0},
+			{0xD450C136u, 0x8B52672Eu, {1520.3367f, 436.2429f, 89.688896f}, 0},
+			{0xB1DEFCA3u, 0xBFCB5023u, {2721.996f, 1308.964f, 73.77101f}, 0},
+			{0x163F17DFu, 0xD210F4AEu, {-5621.5073f, -2941.5405f, 6.193289f}, 0},
+			{0x2304B46Cu, 0xA467995Cu, {-1764.8513f, -435.84152f, 154.99414f}, lockedCards},
+			{0xD81A9DCFu, 0x991E634Cu, {1824.801f, -1244.729f, 42.144f}, 0},
+			{0x39487187u, 0x23CA7896u, {-2370.173f, 477.3042f, 131.94f}, 0},
+			{0x67B70C11u, 0x127B55F8u, {-5530.5195f, -2950.1296f, 2.267496f}, 0},
+			{0xEF16D3D9u, 0xA01720A9u, {1138.0168f, -981.5149f, 69.874f}, 0},
+			{0xEE5881D8u, 0xB6684D4Bu, {2792.9404f, 526.32294f, 68.183f}, 0},
+			{0x8B18F931u, 0xC4ADE9D6u, {-5512.8804f, -2882.4487f, -4.586625f}, 0},
+			{0x05F75559u, 0x46946D9Du, {-2237.721f, 733.1034f, 135.32f}, 0},
+			{0xA84F8BFDu, 0x54AE09D8u, {2533.382f, -1288.7423f, 49.006355f}, 0},
+			{0xAC7120BFu, 0x692E32D8u, {2554.494f, -1313.121f, 49.015f}, 0x9676CE58u},
+			{0xE9F7E62Du, 0x7F005E7Cu, {-379.41263f, 723.19464f, 116.298f}, 0},
+			{0xBC6DCD51u, 0xFD48DB07u, {-2493.829f, -2429.82f, 60.053f}, 0},
+			{0x34D200A7u, 0x12000475u, {-349.3431f, 701.2345f, 117.021f}, 0xBCC0F216u},
+			{0xFB83AC57u, 0xF1FC5283u, {1260.6051f, -404.0308f, 97.042274f}, 0},
+			{0x185F1AF9u, 0x05BA79FFu, {897.704f, 267.7689f, 116.086f}, 0},
+			{0xECB925CCu, 0x16731B6Cu, {1293.065f, -1142.703f, 80.951f}, lockedCards},
+			{0xC38B3C1Fu, 0xD7DDF9F7u, {-2368.58f, 474.1063f, 132.036f}, 0},
+			{0x15D4B717u, 0xC9985D6Cu, {1465.4333f, -1722.4242f, 61.526f}, 0},
+			{0x24965E9Cu, 0xB35630E8u, {2017.7262f, 603.5066f, 160.511f}, 0},
+			{0x2777CBEAu, 0xA4ED9417u, {2264.641f, -1216.958f, 42.159f}, 0},
+			{0x213F56A3u, 0x5D17846Cu, {2249.0874f, -786.92957f, 44.233444f}, 0},
+			{0xABB1AD81u, 0x6B24A086u, {2092.136f, -610.6182f, 41.675f}, lockedCards},
+			{0x0C23AC84u, 0x817ACD32u, {343.94406f, -664.83746f, 41.81849f}, 0},
+			{0x0D8938EAu, 0x8E0FE65Cu, {2443.83f, 292.3813f, 70.086f}, 0},
+			{0xD4C427FFu, 0x260E965Bu, {1882.1376f, -774.1274f, 42.552f}, 0},
+			{0xE39BE9C7u, 0xFD2BCC61u, {2017.882f, 603.4677f, 160.513f}, 0},
+			{0x0426EFDDu, 0x543FFA88u, {218.07047f, 984.11304f, 190.18138f}, 0},
+			{0x03FE7448u, 0x22B1976Cu, {2971.585f, 495.1253f, 48.924f}, 0},
+			{0xAD37E1A8u, 0x8B185569u, {3022.134f, 1353.473f, 42.765f}, 0},
+			{0xC4B6C07Fu, 0x6035FFA5u, {3005.4167f, 481.0203f, 43.84535f}, 0},
+			{0x89B67869u, 0x6E629BFEu, {1346.19f, -1336.252f, 77.584f}, 0},
+			{0x780FFB0Fu, 0x32732420u, {-1766.7922f, -370.1341f, 163.13321f}, 0},
+			{0x1BA629B8u, 0x40CEC0D7u, {1374.716f, 357.7572f, 87.527f}, 0},
+			{0x8917C41Au, 0x16F86D2Bu, {2797.623f, -1160.57f, 47.972f}, 0},
+			{0x4DA59814u, 0x254709C8u, {900.43274f, -1793.2081f, 42.88563f}, 0},
+			{0x7D167E62u, 0xE27A8430u, {2680.114f, -1563.405f, 45.77f}, lockedCards},
+			{0xAEC25773u, 0xF0AA208Fu, {2844.052f, -1429.415f, 45.465f}, 0},
+			{0xCF5541BFu, 0x10C70350u, {-1095.973f, -578.56335f, 81.86386f}, 0},
+			{0x8A07873Eu, 0x3F085FD2u, {756.44556f, -976.17596f, 48.708668f}, 0},
+			{0x72EEAF81u, 0x4B63F889u, {2481.248f, -1102.3859f, 50.097f}, 0},
+			{0x2B49E327u, 0xE17D39A4u, {2536.224f, 712.8621f, 77.564f}, 0},
+			{0xF00BAC35u, 0xE7BC4622u, {-686.29175f, 1041.7072f, 134.979f}, 0},
+			{0xE932D3BFu, 0xF5FBE2A1u, {1444.5529f, 371.65817f, 90.551f}, 0},
+			{0xD75BE035u, 0x8C9F0FE5u, {2498.144f, -416.3022f, 41.604f}, 0},
+			{0xD62F510Au, 0x0C328F0Eu, {2239.033f, -147.8545f, 46.736f}, 0},
+			{0x075735B0u, 0x1A752B93u, {1180.233f, -102.4457f, 94.51f}, 0},
+			{0x4D192CBCu, 0x3CB77017u, {2807.532f, -1064.2872f, 46.529034f}, 0},
+			{0x137DC7D4u, 0xD3649D73u, {499.3431f, 626.9069f, 111.484f}, 0},
+			{0x4936B502u, 0x53561D58u, {2883.431f, 1386.364f, 83.02f}, 0},
+			{0x3054AA02u, 0xDB6E7699u, {-1019.73895f, 1692.807f, 244.10503f}, 0},
+			{0xE6CB5587u, 0x0DFDDBB7u, {-686.1614f, 1041.8195f, 134.98f}, 0},
+			{0x7EE3DAE9u, 0xF83BB033u, {2647.061f, -1246.657f, 52.227f}, lockedCards},
+			{0x652DA67Au, 0x8C6733FAu, {1597.9406f, -1840.4847f, 58.676067f}, 0},
+			{0xE7B3400Au, 0xE747E9BAu, {2735.601f, -1131.445f, 54.084465f}, 0},
+			{0xB7C231CAu, 0xB489843Eu, {-2177.6892f, 723.1006f, 125.20104f}, 0},
+			{0x1217512Du, 0xC3AD2285u, {-955.8195f, -1318.86f, 50.565f}, 0},
+			{0xF15F6C18u, 0x2104DD33u, {2955.7773f, 1318.6669f, 44.55135f}, lockedCards},
+			{0x6DAE597Eu, 0x30617BECu, {2895.3472f, 629.5229f, 57.159115f}, 0},
+			{0x6B8B1054u, 0xFD9F1668u, {1885.8202f, -1342.062f, 42.56024f}, 0},
+			{0x1C6755ECu, 0x58ADCC84u, {1910.805f, -1863.928f, 43.127f}, 0xA05EB4C2u},
+			{0x26DDD421u, 0x69F86F19u, {-312.25717f, 797.13983f, 118.96422f}, 0},
+			{0xD179C035u, 0x7CA17641u, {2630.573f, -1232.3499f, 54.23978f}, 0},
+			{0xCF5B1BA7u, 0x4A6391C6u, {2520.282f, 2290.358f, 176.585f}, 0},
+			{0xE249DB51u, 0x712FDF56u, {1777.888f, -467.9852f, 45.382f}, 0},
+			{0x2D762C0Eu, 0xE5A274E9u, {1412.5834f, -1285.7472f, 77.764946f}, lockedCards},
+			{0x252DA872u, 0x70448A2Fu, {2549.3857f, -1574.2196f, 45.89f}, 0},
+			{0xF33130E3u, 0x7BEDA181u, {-626.60223f, -74.00646f, 83.30023f}, 0},
+			{0x1ADC6693u, 0x8CC74334u, {1317.489f, -2278.623f, 50.338f}, 0},
+			{0xF95AF899u, 0x9E9CE6DFu, {1310.466f, -1354.747f, 77.753f}, 0},
+			{0x5A4B1A17u, 0x4B313FFDu, {-1299.4391f, 408.62317f, 95.99778f}, 0},
+			{0xB397B4C8u, 0x5380509Bu, {-821.4546f, 354.60712f, 98.57238f}, 0},
+			{0x5BB1A6FFu, 0x66A5F6E6u, {1705.5293f, 1509.2961f, 147.299f}, 0},
+			{0xBBD27EDCu, 0xF0C90B2Eu, {-3688.677f, -2562.954f, -14.558f}, 0},
+			{0x9C8825B5u, 0xB9E92532u, {-864.9987f, 333.1751f, 99.744f}, 0},
+			{0x34A7C628u, 0xC828C1B1u, {1210.3336f, -1282.2515f, 76.466f}, 0},
+			{0xC0BB9C86u, 0xA6917E7Fu, {1317.557f, -2278.823f, 50.338f}, 0},
+			{0x99B8AA55u, 0x44872B4Eu, {1052.489f, -1119.746f, 67.831f}, 0},
+			{0xB92C07EAu, 0x122FC698u, {2144.283f, -630.5722f, 42.566f}, 0},
+			{0x3A8BD13Du, 0x1FF66225u, {1704.7958f, -381.77344f, 49.74525f}, 0},
+			{0xF051CD84u, 0x7E271E8Du, {-406.2699f, 663.417f, 115.022f}, 0},
+			{0x4AAD1073u, 0x8B70B920u, {1415.123f, -1399.677f, 81.949f}, 0},
+			{0x9E654F25u, 0x59B355A6u, {2274.719f, -1522.219f, 43.352f}, 0},
+			{0x92FCDA4Bu, 0x6745F0CBu, {2367.846f, -1468.147f, 45.9f}, lockedCards},
+			{0x42DD99FBu, 0xC0F2241Eu, {2634.167f, -926.4946f, 42.468f}, 0},
+			{0x14E18915u, 0x8F4840CBu, {594.8486f, 706.4322f, 117.70962f}, 0},
+			{0x32EA8311u, 0x907EB97Au, {1393.947f, -840.518f, 68.165f}, 0},
+			{0x889E2180u, 0xDF3D56DEu, {1622.3319f, -362.6046f, 76.4f}, 0},
+			{0xCDDF08E7u, 0xEC76F151u, {2090.394f, -1820.205f, 42.975f}, 0},
 		};
-		static constexpr Trail trails[] = {
-			{"COL_TH_SUB_JACK_HALL", "Jack Hall Gang", 0xD6791CBBu, 3,
-				{joaat_hash("DOCUMENT_TREASURE_MAP_01"), joaat_hash("DOCUMENT_TREASURE_MAP_02"), joaat_hash("DOCUMENT_TREASURE_MAP_03")},
-				{{-584.084f, -402.177f, 78.930f}, {-367.073f, 300.103f, 89.399f}, {131.066f, 1828.480f, 199.709f}, {1619.196f, 1487.477f, 145.235f}}},
-			{"COL_TH_SUB_HIGH_STAKES", "High Stakes", 0x5F172DE1u, 3,
-				{joaat_hash("DOCUMENT_TREASURE_MAP_04"), joaat_hash("DOCUMENT_TREASURE_MAP_05"), joaat_hash("DOCUMENT_TREASURE_MAP_06")},
-				{{-1164.743f, 413.032f, 59.786f}, {-1043.863f, 422.021f, 46.767f}, {-948.708f, 1634.250f, 243.932f}, {416.896f, 1603.250f, 186.269f}}},
-			{"COL_TH_SUB_POISONOUS_TRAIL", "The Poisonous Trail", 0x87CB8069u, 3,
-				{joaat_hash("DOCUMENT_TREASURE_MAP_07"), joaat_hash("DOCUMENT_TREASURE_MAP_08"), joaat_hash("DOCUMENT_TREASURE_MAP_09")},
-				{{-948.567f, 2170.226f, 341.244f}, {1099.800f, -648.547f, 97.832f}, {2675.020f, 424.892f, 81.822f}, {2315.730f, 1051.170f, 66.878f}}},
-			{"COL_TH_SUB_TRESOR_DES_MORTS", "Le Trésor des Morts", 0x7A8DE5EAu, 2,
-				{joaat_hash("DOCUMENT_TREASURE_MAP_10"), joaat_hash("DOCUMENT_TREASURE_MAP_11")},
-				{{-323.033f, -150.193f, 50.885f}, {2326.717f, -1513.747f, 42.936f}, {2687.097f, -1064.525f, 45.891f}}},
-			{"COL_TH_SUB_ELEMENTAL_TRAIL", "The Elemental Trail", 0xCBA5081Bu, 3,
-				{joaat_hash("DOCUMENT_TREASURE_MAP_13"), joaat_hash("DOCUMENT_TREASURE_MAP_14"), joaat_hash("DOCUMENT_TREASURE_MAP_15")},
-				{{-6325.941f, -3671.488f, -13.461f}, {-2775.088f, -3209.429f, -7.995f}, {-5216.411f, -3442.451f, -16.056f}, {-3309.310f, -2840.246f, -6.908f}}},
-			{"COL_TH_SUB_LANDMARKS_OF_RICHES", "Landmarks of Riches", 0x3A24E64Du, 4,
-				{joaat_hash("DOCUMENT_TREASURE_MAP_16"), joaat_hash("DOCUMENT_TREASURE_MAP_17"), joaat_hash("DOCUMENT_TREASURE_MAP_18"), joaat_hash("DOCUMENT_TREASURE_MAP_19")},
-				{{-2936.589f, -138.644f, 199.232f}, {2415.474f, -738.765f, 45.443f}, {745.325f, 1819.233f, 241.205f}, {1499.408f, -1836.724f, 56.816f}, {-2154.840f, 78.239f, 309.889f}}},
+		struct Alternate { Hash id; Clue point; bool guarma; };
+		static constexpr Alternate alternatives[] = {
+			{0x2D7D2AE9u, {315.2106f, 1491.739f, 181.095f}, false},
+			{0xD450C136u, {1298.2885f, -6931.2275f, 54.608105f}, true},
+			{0xD4C427FFu, {1474.2675f, -7162.4556f, 75.82223f}, true},
+			{0x8917C41Au, {1317.618f, -6878.364f, 54.854f}, true},
+			{0x5BB1A6FFu, {322.8903f, 1510.942f, 183.288f}, false},
+			{0x34A7C628u, {1500.3998f, -7148.927f, 72.46616f}, true},
+			{0xF051CD84u, {365.4175f, 1477.3065f, 184.54236f}, false},
 		};
-		enum { JackHall, HighStakes, Poisonous, Morts, Elemental, Landmarks, Torn, Sketch };
+		struct Site { Hash id; Clue point; };
+		static constexpr Site bones[] = {
+			{0x460F2E84u, {365.95737f, -15.489285f, 99.159325f}},
+			{0x32F18849u, {915.6336f, -240.87979f, 86.42093f}},
+			{0x69ABF5BDu, {862.157f, -435.27606f, 81.837654f}},
+			{0xCADCB81Du, {285.0005f, -436.2345f, 91.644394f}},
+			{0xBC5D1B1Eu, {-2392.8506f, 325.83276f, 200.43872f}},
+			{0xCFB441CCu, {-572.901f, 958.15f, 86.249f}},
+			{0x04FBAC5Au, {-965.386f, 122.481f, 69.053f}},
+			{0x858B2D83u, {1636.0956f, 806.74963f, 142.04263f}},
+			{0x734D8908u, {-4436.045f, -2216.539f, 38.71673f}},
+			{0xAA78F75Eu, {-4212.1694f, -2885.4182f, 9.825535f}},
+			{0x1D515DF1u, {-3045.677f, -2286.4397f, 46.018578f}},
+			{0xBFB8A2B5u, {-2693.5776f, -3191.6792f, -9.232497f}},
+			{0xAEEA0118u, {-143.638f, 1159.298f, 159.662f}},
+			{0xE4676C12u, {730.7349f, 2023.8434f, 258.62292f}},
+			{0xD335C9AFu, {148.952f, 1585.2565f, 170.44453f}},
+			{0x8A5737FBu, {1593.0f, 2038.0f, 322.683f}},
+			{0x768C9066u, {1351.3945f, 1450.2719f, 231.87695f}},
+			{0xAD5BFE04u, {2070.6006f, 1707.8423f, 163.06178f}},
+			{0x9C165B79u, {442.634f, 1617.397f, 206.314f}},
+			{0x35C30EC8u, {2788.887f, 1842.501f, 150.9961f}},
+			{0x7E547CE6u, {2343.718f, 1101.5607f, 100.25445f}},
+			{0x6C07D84Du, {2803.406f, 729.27783f, 74.33608f}},
+			{0x2F84DF44u, {-609.0836f, 853.6255f, 110.82547f}},
+			{0x1BF43823u, {-2314.1902f, -15.207871f, 254.28323f}},
+			{0x5307A649u, {441.0625f, -163.35333f, 118.991684f}},
+			{0x4190035Au, {-1517.8359f, 743.8088f, 125.30164f}},
+			{0xE73F4EBAu, {-3571.0417f, -3605.395f, 19.868584f}},
+			{0xD4E8AA0Du, {-4439.4297f, -3663.5635f, 55.61619f}},
+			{0x0C0B9852u, {-5280.443f, -2692.6404f, 14.475735f}},
+			{0xFACA75D0u, {-5393.255f, -3053.1165f, 10.464636f}},
+		};
+		static constexpr Site carvings[] = {
+			{0x2F2182EFu, {-1637.2524f, 1301.6466f, 362.5982f}},
+			{0xC349174Cu, {-236.07027f, 1796.1417f, 200.84154f}},
+			{0x547B16EFu, {419.02197f, 1637.1975f, 196.06229f}},
+			{0xF42F1D17u, {-226.47282f, 1329.2312f, 174.80373f}},
+			{0xA24CC13Fu, {-2585.6511f, -444.62125f, 147.72884f}},
+			{0x3C61756Fu, {-1897.1229f, -50.89422f, 281.52298f}},
+			{0x1F94A04Bu, {-423.55643f, -252.69328f, 80.49623f}},
+			{0xCD44EC08u, {1324.2236f, 956.79114f, 157.14847f}},
+			{0x1D310B2Bu, {2677.131f, 1696.9546f, 135.2095f}},
+			{0x112B65B5u, {2470.7566f, 967.82605f, 86.50235f}},
+		};
 
-		static void Add()
+		static void Add(Find find, int index, const Clue &point, int sprite, const string &name)
 		{
-			for (int i = 0; i <= Sketch; ++i)
+			MarkerEntry m;
+			m.find = find;
+			m.findIndex = index;
+			m.sprite = sprite;
+			m.name = name;
+			m.x = point.x;
+			m.y = point.y;
+			m.z = point.z;
+			g_markers.push_back(m);
+		}
+
+		static void AddPins()
+		{
+			if (g_cigaretteCards)
 			{
-				MarkerEntry m;
-				m.treasure = i;
-				m.sprite = static_cast<int>(0xBC1E4FC8u);
-				if (i == Torn) m.name = Label("0x1C8DB9C9", "Mended Treasure Map");
-				else if (i == Sketch) m.name = Label("DOCUMENT_MAP_TOWNSECRET_ASB", "Sketched Map");
-				else m.name = Label(trails[i].label, trails[i].fallback);
-				g_markers.push_back(m);
+				const string fallback = Label("0x7216F534", "Cigarette Card");
+				for (int i = 0; i < int(_countof(cards)); ++i)
+				{
+					const auto &card = cards[i];
+					const string name = TrimText(invoke<const char *>(0xBD5DD5EAE2B6CE14ull, card.item));
+					Add(Find::Card, i, card.point, 0x4A2357A9, ValidText(name) ? name : fallback);
+				}
+			}
+			if (g_dinosaurBones)
+			{
+				const string name = Label("0x1B843A98", "Dinosaur Bone");
+				for (int i = 0; i < int(_countof(bones)); ++i)
+					Add(Find::Bone, i, bones[i].point, 0x676D901A, name);
+			}
+			if (g_rockCarvings)
+			{
+				const string name = Label("0x23187239", "Rock Carving");
+				for (int i = 0; i < int(_countof(carvings)); ++i)
+					Add(Find::Carving, i, carvings[i].point, static_cast<int>(0xE61B649Eu), name);
 			}
 		}
 	}
 
 	static void AddCollectibles()
 	{
+		CollectionPins::AddPins();
 		if (g_gangs) GangPins::Add();
-		if (g_treasureMaps) TreasurePins::Add();
 		if (g_pamphlets)
 		{
 			for (int i = 0; i < int(_countof(pamphlets)); ++i)
@@ -15293,7 +16137,7 @@ namespace WorldMarkers
 		for (auto &m : g_markers)
 		{
 			m.target = 0;
-			if (m.treasure < 0) m.inspected = false;
+			m.inspected = false;
 		}
 		InterlockedExchange(&pending, 0);
 		if (newSession) for (auto &visit : horseVisits) visit = {};
@@ -16093,73 +16937,12 @@ namespace WorldMarkers
 		return true;
 	}
 
-	static int TreasureStage(const Hash *maps, int count)
+	template<size_t N>
+	static int TrophyMapStage(const Hash (&maps)[N])
 	{
-		while (count && !HasItem(maps[count - 1])) --count;
-		return count;
-	}
-
-	namespace TreasurePins
-	{
-		static bool Stage(MarkerEntry &m, Ped player, const Vector3 &pos, const TrophyProgress &trophy)
-		{
-			const int i = m.treasure;
-			Clue p{};
-			bool uncertain = false;
-			if (i == Torn)
-			{
-				uint32_t bits;
-				if (!RdG(40 + 8863 + 150, bits) || (bits & 4u) ||
-					WEAPON::HAS_PED_GOT_WEAPON(player, joaat_hash("WEAPON_REVOLVER_SCHOFIELD_GOLDEN"), FALSE, FALSE)) return false;
-				constexpr Clue halves[] = {{-2531.5f, 1174.4f, 225.9f}, {3026.4f, 1778.0f, 84.2f}};
-				if ((bits & 3u) == 3u) p = {-4389.58f, -2166.55f, 50.81f};
-				else if (bits & 1u) p = halves[1];
-				else if (bits & 2u) p = halves[0];
-				else p = RoadEncounters::Distance2(pos, halves[0].x, halves[0].y) <
-					RoadEncounters::Distance2(pos, halves[1].x, halves[1].y) ? halves[0] : halves[1];
-			}
-			else if (i == Sketch)
-			{
-				if (invoke<int>(0xF83D3DDA4D3C8169ull, joaat_hash("wilderness_chest_78")) > 0) return false;
-				p = HasItem(joaat_hash("DOCUMENT_MAP_TOWNSECRET_ASB")) ? Clue{2302.882f, 1045.564f, 115.792f} :
-					Clue{2897.75f, 1673.25f, 0.0f};
-			}
-			else
-			{
-				const auto &trail = trails[i];
-				if ((i == Morts && !DLC2::IS_DLC_PRESENT(0xD7852B73u)) ||
-					((i == Elemental || i == Landmarks) && !PcContent()) ||
-					invoke<int>(0xF83D3DDA4D3C8169ull, trail.reward) > 0) return false;
-				if ((i == Elemental && trophy.needed[CrowBeak]) || (i == Landmarks && trophy.richesShown)) return false;
-				const int step = TreasureStage(trail.maps, trail.count);
-				p = trail.points[step];
-				if (i == HighStakes && step == 0)
-				{
-					uint32_t actor;
-					if (ScriptValue("beat_treasure_hunter", 497, actor) && actor &&
-						ENTITY::DOES_ENTITY_EXIST(actor) && ENTITY::GET_ENTITY_MODEL(actor) == joaat_hash("RE_TREASUREHUNTER_MALES_01"))
-					{
-						const auto point = ENTITY::GET_ENTITY_COORDS(actor, TRUE, TRUE);
-						p = {point.x, point.y, point.z};
-					}
-					else
-					{
-						if (StoryMissionState(1835011, 16) < 5) return false;
-						uncertain = true;
-					}
-				}
-				if (m.inspected != uncertain)
-				{
-					m.inspected = uncertain;
-					m.name = Label(trail.label, trail.fallback) + (uncertain ? " (?)" : "");
-					m.currentSprite = 0;
-				}
-			}
-			m.x = p.x;
-			m.y = p.y;
-			m.z = p.z;
-			return true;
-		}
+		int stage = int(N);
+		while (stage && !HasItem(maps[stage - 1])) --stage;
+		return stage;
 	}
 
 	static void ReadTrophyProgress(Ped player, bool hunting, TrophyProgress &progress)
@@ -16170,8 +16953,10 @@ namespace WorldMarkers
 			needed[i] = !HasItem(Joaat(trophies[i].item));
 		if (needed[CrowBeak])
 		{
-			const auto &route = TreasurePins::trails[TreasurePins::Elemental];
-			progress.trail = TreasureStage(route.maps, route.count);
+			static constexpr Hash elementalMaps[] = {
+				joaat_hash("DOCUMENT_TREASURE_MAP_13"), joaat_hash("DOCUMENT_TREASURE_MAP_14"), joaat_hash("DOCUMENT_TREASURE_MAP_15")
+			};
+			progress.trail = TrophyMapStage(elementalMaps);
 		}
 
 		auto missing = [](int i) { return !HasItem(Joaat(trophies[i].part)); };
@@ -16208,8 +16993,11 @@ namespace WorldMarkers
 		}
 		if (needed[GoldEarring] || needed[SilverEarring] || needed[GoldBracelet] || needed[SilverBracelet])
 		{
-			const auto &route = TreasurePins::trails[TreasurePins::Landmarks];
-			progress.riches = TreasureStage(route.maps, route.count);
+			static constexpr Hash landmarkMaps[] = {
+				joaat_hash("DOCUMENT_TREASURE_MAP_16"), joaat_hash("DOCUMENT_TREASURE_MAP_17"),
+				joaat_hash("DOCUMENT_TREASURE_MAP_18"), joaat_hash("DOCUMENT_TREASURE_MAP_19")
+			};
+			progress.riches = TrophyMapStage(landmarkMaps);
 		}
 	}
 
@@ -16284,14 +17072,19 @@ namespace WorldMarkers
 				progress.richesShown = true;
 				x = trophies[progress.riches].x;
 				y = trophies[progress.riches].y;
-				if (i > progress.riches) hint = Hint::Treasure;
+				if (i > progress.riches) hint = Hint::Landmarks;
 			}
 		}
 		else if (i == CrowBeak)
 		{
-			const Clue &p = TreasurePins::trails[TreasurePins::Elemental].points[progress.trail];
-			x = p.x;
-			y = p.y;
+			static constexpr float steps[][2] = {
+				{-6325.941f, -3671.488f}, {-2775.088f, -3209.429f}, {-5216.411f, -3442.451f}
+			};
+			if (progress.trail < int(_countof(steps)))
+			{
+				x = steps[progress.trail][0];
+				y = steps[progress.trail][1];
+			}
 		}
 		else if (i == Handcuffs && progress.cardMail)
 		{
@@ -16308,7 +17101,7 @@ namespace WorldMarkers
 		if (m.trophyHint != hint || m.name.empty())
 		{
 			m.trophyHint = hint;
-			m.name = hint == Hint::Treasure ? Label("COL_TH_SUB_LANDMARKS_OF_RICHES", "Landmarks of Riches") :
+			m.name = hint == Hint::Landmarks ? Label("COL_TH_SUB_LANDMARKS_OF_RICHES", "Landmarks of Riches") :
 				Label(site.item, site.title);
 			if (site.part) m.name += " (" + Label(site.part, site.material) + ")";
 			if (hint == Hint::BothEarrings)
@@ -16321,6 +17114,51 @@ namespace WorldMarkers
 		m.x = x;
 		m.y = y;
 		return true;
+	}
+
+	namespace CollectionPins
+	{
+		struct Progress
+		{
+			bool cardsReady, deborah, francis, guarma, wallace;
+
+			Progress(Ped player, const Vector3 &pos)
+			{
+				cardsReady = g_cigaretteCards && StoryMissionState(1347702, 38) >= 5 && InventoryReady(player);
+				deborah = g_dinosaurBones && StoryMissionState(1347702, 39) >= 5 &&
+					TEXTURE::HAS_STREAMED_TEXTURE_DICT_LOADED("blips_mp");
+				francis = g_rockCarvings && StoryMissionState(1347702, 49) >= 5;
+				guarma = pos.y < -5000.0f;
+				wallace = RoadEncounters::Distance2(pos, 340.0f, 1490.0f) < 75.0f * 75.0f;
+			}
+
+			bool ShowCard(MarkerEntry &m) const
+			{
+				if (!cardsReady) return false;
+				const auto &card = cards[m.findIndex];
+				if (card.group && invoke<BOOL>(0x76E98B52369A289Cull, card.group) &&
+					!invoke<BOOL>(0xDCC374913DE6AAA6ull, card.group)) return false;
+				const Clue *point = &card.point;
+				if (guarma || wallace)
+					for (const auto &alt : alternatives)
+						if (alt.id == card.id && alt.guarma == guarma) { point = &alt.point; break; }
+				if (guarma && point == &card.point) return false;
+				if (invoke<int>(0xF83D3DDA4D3C8169ull, card.id) > 0 || HasItem(card.item)) return false;
+				m.x = point->x;
+				m.y = point->y;
+				m.z = point->z;
+				return true;
+			}
+
+			bool Visible(MarkerEntry &m) const
+			{
+				if (m.find == Find::Card) return ShowCard(m);
+				const bool bone = m.find == Find::Bone;
+				if (guarma || !(bone ? deborah : francis)) return false;
+				const Hash id = (bone ? bones : carvings)[m.findIndex].id;
+				return invoke<int>(0xF83D3DDA4D3C8169ull, id) == 0 && invoke<int>(0x9A03F22AD446EEACull, id) == 0;
+			}
+		};
 	}
 
 	static void Scan(Ped player)
@@ -16406,21 +17244,18 @@ namespace WorldMarkers
 		int tracking = -1;
 		uint32_t dreamsFound = 0;
 		const bool dreamsReady = g_dreamcatchers && RdG(40 + 8863 + 148, dreamsFound);
-		const bool itemsReady = (g_pamphlets || g_treasureMaps) && InventoryReady(player);
+		const bool pamphletsReady = g_pamphlets && InventoryReady(player);
+		const CollectionPins::Progress finds(player, pos);
 		GangPins::Progress gangs;
 		if (g_gangs) gangs.Read();
 		for (auto &m : g_markers)
 		{
 			bool hidden;
-			if (m.hideout >= 0) hidden = !gangs.Hideout(m);
-			else if (m.treasure >= 0)
-			{
-				if (!itemsReady) continue;
-				hidden = !TreasurePins::Stage(m, player, pos, progress);
-			}
+			if (m.find != MarkerEntry::Find::None) hidden = !finds.Visible(m);
+			else if (m.hideout >= 0) hidden = !gangs.Hideout(m);
 			else if (m.pamphlet >= 0)
 			{
-				if (!itemsReady) continue;
+				if (!pamphletsReady) continue;
 				const auto &site = pamphlets[m.pamphlet];
 				hidden = HasItem(site.item) || invoke<int>(0xF83D3DDA4D3C8169ull, site.chest) > 0;
 			}
