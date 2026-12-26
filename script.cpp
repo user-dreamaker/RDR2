@@ -261,7 +261,13 @@ void ResetKeyState(DWORD key)
 		memset(&keyStates[key], 0, sizeof(keyStates[0]));
 }
 
-enum class ApocalypseLook { Death, Famine, Pestilence, War };
+enum class ApocalypseLook { Death, Famine, Pestilence, War, Shadowfax, Nightmare };
+
+static constexpr bool IsShireBonus(ApocalypseLook look)
+{
+	return look == ApocalypseLook::Shadowfax || look == ApocalypseLook::Nightmare;
+}
+
 struct CoatSet;
 static void LoadApocalypseHorses(const string &iniPath);
 
@@ -7837,6 +7843,13 @@ static void LoadApocalypseHorses(const string &iniPath)
 	loadGroup(ApocalypseLook::Famine, "FamineHorse", CoatStyle::Black, 0xBC0833FC, { "Famine", "Famine Horse", "Fome" });
 	loadGroup(ApocalypseLook::Pestilence, "PestilenceHorse", CoatStyle::White, 0xBC0833FC, { "Pestilence", "Pestilence Horse", "Peste" });
 	loadGroup(ApocalypseLook::War, "WarHorse", CoatStyle::Red, 0xBC0833FC, { "War", "War Horse", "Guerra" });
+
+	g_apocalypseHorses.push_back({ ApocalypseLook::Shadowfax,
+		{ { joaat_hash("A_C_HORSE_SHIRE_LIGHTGREY"), 0, CoatStyle::Pale, 0.0f, 1.0f } },
+		{ "Shadowfax", "Scadufax" } });
+	g_apocalypseHorses.push_back({ ApocalypseLook::Nightmare,
+		{ { joaat_hash("A_C_HORSE_SHIRE_RAVENBLACK"), hasRedEyes ? kRedHorseEyes : 0u, CoatStyle::Black, 0.0f, 1.0f } },
+		{ "Nightmare", "Pesadelo" } });
 }
 
 static const CoatSet *FindApocalypseHorse(Ped horse, DWORD *resolvedModel, DWORD *visibleModelOut, ApocalypseLook *look)
@@ -7865,13 +7878,18 @@ static const CoatSet *FindApocalypseHorse(Ped horse, DWORD *resolvedModel, DWORD
 		realModel = g_map[donor].realModel;
 	if (visibleModel != horseSlot.model && visibleModel != realModel) return nullptr;
 	if (resolvedModel) *resolvedModel = realModel;
-	if (horseSlot.gender != 1) return nullptr;
 
+	string nickname;
 	for (const ApocalypseHorseEntry &entry : g_apocalypseHorses)
 	{
+		if (horseSlot.gender != 1 && entry.look != ApocalypseLook::Nightmare) continue;
 		const CoatSet *selected = entry.FindModel(realModel);
 		if (!selected) continue;
-		const string nickname = TrimNickname(ReadName(slot));
+		if (nickname.empty())
+		{
+			nickname = TrimNickname(ReadName(slot));
+			if (nickname.empty()) return nullptr;
+		}
 		for (const string &requiredName : entry.requiredNames)
 		{
 			if (!SameName(nickname, requiredName)) continue;
@@ -8595,9 +8613,12 @@ static bool PrepareCoatTags(CoatState &state, DWORD now)
 			if (pale) continue;
 			if (black || white)
 			{
-				tag.drawable = head ? 0x2C372A0F : 0x5D586036;
-				tag.normal = head ? 0xFD40F592 : 0x50F43B95;
-				tag.material = head ? 0xDCCE9465 : 0x409566E9;
+				if (set.lean > 0.0f)
+				{
+					tag.drawable = head ? 0x2C372A0F : 0x5D586036;
+					tag.normal = head ? 0xFD40F592 : 0x50F43B95;
+					tag.material = head ? 0xDCCE9465 : 0x409566E9;
+				}
 				if (black)
 				{
 					tag.albedo = head ? 0x2B5C884B : 0xA1AC42C9;
@@ -8730,9 +8751,10 @@ static void ApplyApocalypseVisuals(bool inStable)
 		const bool selectedHorse = i == selectedSlot || (i == kSlots && selectedSlot == 0);
 		ApocalypseLook look = ApocalypseLook::Death;
 		const CoatSet *cs = FindApocalypseVisualHorse(ped, &look);
-		if (!cs) continue;
+		if (!cs || look == ApocalypseLook::Shadowfax) continue;
 		const bool war = look == ApocalypseLook::War;
-		if (i == 0 && inStable && cs->style != CoatStyle::Pale)
+		const bool shire = IsShireBonus(look);
+		if (i == 0 && inStable && !shire && cs->style != CoatStyle::Pale)
 		{
 			stableHorse = ped;
 			lastStableHorse = now;
@@ -8743,7 +8765,7 @@ static void ApplyApocalypseVisuals(bool inStable)
 			if (tracked.ped == ped) { state = &tracked; break; }
 
 		const bool visible = inStable && ENTITY::IS_ENTITY_VISIBLE(ped);
-		if (inStable) CleanApocalypseHorse(ped, visible || selectedHorse || i == kSlots || !state);
+		if (inStable && !shire) CleanApocalypseHorse(ped, visible || selectedHorse || i == kSlots || !state);
 		const bool checkCoat = inStable || (exiting && i == 0);
 		const DWORD reapplyMs = checkCoat ? (selectedHorse ? 16 : 32) : 1000;
 		if (state)
@@ -8850,7 +8872,11 @@ static void ApplyApocalypseAlwaysCleanCalm(bool refresh, bool inStable)
 	for (int slot = 0; slot < kSlots; ++slot)
 	{
 		const Ped horse = SlotPed(slot);
-		if (refresh) active[slot] = horse && FindApocalypseHorse(horse) ? horse : 0;
+		if (refresh)
+		{
+			ApocalypseLook look = ApocalypseLook::Death;
+			active[slot] = horse && FindApocalypseHorse(horse, nullptr, nullptr, &look) && !IsShireBonus(look) ? horse : 0;
+		}
 		if (!horse || active[slot] != horse || !ENTITY::DOES_ENTITY_EXIST(horse) || ENTITY::IS_ENTITY_DEAD(horse)) continue;
 		if (horse == mount) protectedMount = horse;
 		if (refresh) AUDIO::SET_ANIMAL_MOOD(horse, 0);
@@ -12508,10 +12534,28 @@ namespace SaddleStats
 		}
 	};
 
+	static constexpr uint32_t pauseMenu = joaat_hash("pause_menu");
 	static Script scripts[] = {
 		{ joaat_hash("player_horse") }, { joaat_hash("shop_horse_shop_sp") },
-		{ joaat_hash("shop_horse_shop") }, { joaat_hash("shop_trapper") }
+		{ joaat_hash("shop_horse_shop") }, { joaat_hash("shop_trapper") }, { pauseMenu }
 	};
+
+	static void KeepPauseMenuLoaded(bool needed, DWORD now)
+	{
+		static bool requested = false;
+		static DWORD requestedAt = 0;
+		if (requested && (!needed || (now - requestedAt >= 5000 && !SCRIPT::HAS_SCRIPT_WITH_NAME_HASH_LOADED(pauseMenu))))
+		{
+			SCRIPT::SET_SCRIPT_WITH_NAME_HASH_AS_NO_LONGER_NEEDED(pauseMenu);
+			requested = false;
+		}
+		if (needed && !requested)
+		{
+			SCRIPT::REQUEST_SCRIPT_WITH_NAME_HASH(pauseMenu);
+			requestedAt = now;
+			requested = true;
+		}
+	}
 
 	static void Shutdown()
 	{
@@ -12531,6 +12575,7 @@ namespace SaddleStats
 		if ((!configured && !legendaryPelts) || NETWORK::NETWORK_IS_SESSION_ACTIVE() || NETWORK::NETWORK_IS_GAME_IN_PROGRESS())
 		{
 			if (active) Shutdown();
+			KeepPauseMenuLoaded(false, now);
 			return;
 		}
 		static const auto lookup = ResolveNativeHandlerLookup();
@@ -12549,6 +12594,7 @@ namespace SaddleStats
 		if (legendaryPelts && !Pelts::add) Pelts::add = lookup(0xCB5D11F9508A928Dull);
 		active = true;
 		const bool stats = configured && listEffects && readEffect && listEffects != readEffect;
+		KeepPauseMenuLoaded(stats, now);
 		for (auto &script : scripts)
 			if (stats || script.installed) script.Update(stats);
 		Pelts::Update(legendaryPelts);
@@ -14180,7 +14226,222 @@ namespace Tailor
 	static constexpr uint32_t kInShop = joaat_hash("INV_REQ_TYPE_IN_SHOP");
 	static constexpr uint32_t kStoryMode = joaat_hash("INV_REQ_TYPE_SP");
 	static constexpr uint32_t kClothing = joaat_hash("CLOTHING");
-	static constexpr uint32_t kOutfit = joaat_hash("CI_CATEGORY_WARDROBE_OUTFIT");
+	static bool IsGarmentCategory(uint32_t category)
+	{
+		switch (category)
+		{
+			case joaat_hash("CI_CATEGORY_WARDROBE_HAT"):
+			case joaat_hash("CI_CATEGORY_WARDROBE_SHIRT"):
+			case joaat_hash("CI_CATEGORY_WARDROBE_VEST"):
+			case joaat_hash("CI_CATEGORY_WARDROBE_PANT"):
+			case joaat_hash("CI_CATEGORY_WARDROBE_BOOTS"):
+			case joaat_hash("CI_CATEGORY_WARDROBE_CHAPS"):
+			case joaat_hash("CI_CATEGORY_WARDROBE_NECKWEAR"):
+			case joaat_hash("CI_CATEGORY_WARDROBE_SUSPENDERS"):
+			case joaat_hash("CI_CATEGORY_WARDROBE_GLOVES"):
+			case 0x6F58734F: case 0xC8F18EFC: case 0xEE36E737:
+				return true;
+			default:
+				return false;
+		}
+	}
+
+	struct ColourPage
+	{
+		uint32_t layout, page, count;
+		initializer_list<uint32_t> extra;
+	};
+
+	static const ColourPage kColours[] = {
+		{ 0x00D9F2BA, 0x29E6B4B3, 11, { 0xB4B8EF9C } },
+		{ 0x00D9F2BA, 0x80500251, 9, { 0x673A0749 } },
+		{ 0x00D9F2BA, 0xB636149B, 9, { 0xFA1FAD0B } },
+		{ 0x00D9F2BA, 0xCE5A9FCD, 8, { 0x6D6D5755, 0x97ABABD1 } },
+		{ 0x10E69C7C, 0x60CF96F7, 14, { 0xFFF64C8A, 0x95270C53, 0x169F8F4A, 0x2126A458 } },
+		{ 0x10E69C7C, 0x8C5A87B4, 20, { 0x19689676 } },
+		{ 0x10E69C7C, 0x96E2D34D, 20, { 0x451BD071, 0x96D20478 } },
+		{ 0x10E69C7C, 0xAE0D023C, 8, { 0x7EF7B514, 0x93DD9007 } },
+		{ 0x10E69C7C, 0xB733B5FD, 6, { 0xE24FE499, 0x318D40B7, 0xF2E9C5B1 } },
+		{ 0x10E69C7C, 0xBEB7656A, 14, { 0x4356E44A, 0x6FDABD55 } },
+		{ 0x10E69C7C, 0xC6619EB8, 9, { 0xD00D4014, 0x888DF417 } },
+		{ 0x11964EA9, 0x26699425, 6, { 0x94F7AE6E, 0x4EC52AA0, 0x21194F45, 0x6AB8E287 } },
+		{ 0x11964EA9, 0x9BE2366D, 16, { 0x2D3C090C, 0x24B42FE4, 0x2EE54446, 0x13508D1D } },
+		{ 0x11964EA9, 0xE9B03FCE, 9, { 0x14AD04A8, 0x50A2F964 } },
+		{ 0x3344CA48, 0x41D8B2AB, 9, { 0x11E173FA } },
+		{ 0x3344CA48, 0x5661B9B3, 7, { 0xBCCF1686, 0xE17ADFDD, 0x265AE99C } },
+		{ 0x3344CA48, 0x5E35328F, 6, { 0x550183EF } },
+		{ 0x3344CA48, 0x883A51A9, 8, { 0x7370DF5A } },
+		{ 0x3344CA48, 0xA78DD31F, 7, { 0x7445D866, 0xD9C90527, 0x7CB74B05 } },
+		{ 0x3344CA48, 0xAF2A354E, 5, { 0x258D6A24 } },
+		{ 0x3344CA48, 0xD8EACFCE, 6, { 0xDE9B6D84, 0xC8054058 } },
+		{ 0x34299EB8, 0x0C373873, 8, { 0xA57BC291, 0x565FD039 } },
+		{ 0x34299EB8, 0x0FEE95DD, 5, { 0x26FEB3EF, 0xCB07100F, 0x815AE8A6, 0x50B98764 } },
+		{ 0x34299EB8, 0x18A1373E, 9, { 0x00498AA3 } },
+		{ 0x34299EB8, 0x3795F172, 9, { 0xE7DE9EEB } },
+		{ 0x34299EB8, 0x436CF1C9, 8, { 0x0EBF63B6 } },
+		{ 0x34299EB8, 0x49F9CCF5, 7, { 0x47922DD6 } },
+		{ 0x34299EB8, 0x6BF32EC9, 7, { 0x2D207906 } },
+		{ 0x34299EB8, 0xD5B89A3C, 9, { 0x2F6418EC } },
+		{ 0x34299EB8, 0xE21E69CC, 8, { 0xA3CDE76F, 0xF2F4863E } },
+		{ 0x34299EB8, 0xF7705B9A, 7, { 0x2E74CFDE, 0x6BC9CA5B } },
+		{ 0x60F31DC3, 0x3027C65B, 8, { 0x77B6A0D8, 0x8E1BCDA2, 0xD6D6DF1B } },
+		{ 0x60F31DC3, 0x5C4E3AED, 8, { 0x00DAF6E9, 0x0F1E930C } },
+		{ 0x60F31DC3, 0x75304105, 8, { 0xC2AD4C0C, 0xD166D2F9, 0x67F696AC, 0x8B3E5D3B } },
+		{ 0x60F31DC3, 0x8D54B95F, 10, { 0xCB1F62EF, 0xB444C132 } },
+		{ 0x60F31DC3, 0xC4C8DF08, 8, { 0x36B8E374, 0x70CA0AB7, 0x92454DAD, 0x33FA9119, 0x47103744 } },
+		{ 0x60F31DC3, 0xFCAA0570, 8, { 0x257A356C } },
+		{ 0x6D4672C0, 0x801B36E0, 6, { 0x5C164AB0, 0x5F29D0DF, 0x3A9D87C7, 0x48D0242C } },
+		{ 0x6D4672C0, 0x97BA59D7, 9, { 0x874181F3, 0xBCACECC9 } },
+		{ 0x6D4672C0, 0xC4C69927, 3, { 0x5D5D9122 } },
+		{ 0x6D4672C0, 0xE98B6369, 14, { 0x541721EE, 0x63CA4AEF } },
+		{ 0x6D4672C0, 0xF1695D52, 6, { 0x5B26883F, 0x6A38A663, 0x928F7714, 0x9D6E8CD2 } },
+		{ 0x868C09F3, 0x89460927, 7, { 0x71B6D9F2, 0x6E7153A2, 0x0AA10BCC } },
+		{ 0x868C09F3, 0x9F743D96, 6, { 0xD8B5F741, 0x90E0E798 } },
+		{ 0x914C798B, 0x1419D79A, 7, { 0x454BD427, 0x99D2C74F, 0x49C95D2A } },
+		{ 0x914C798B, 0x2813E05E, 8, { 0x65869B8F } },
+		{ 0x914C798B, 0x4C1BA3F1, 4, { 0x84DBD793 } },
+		{ 0x914C798B, 0x56F1AAB6, 5, { 0x6E03ADEE } },
+		{ 0x914C798B, 0x6BEFE8E1, 3, { 0x93795C24 } },
+		{ 0x914C798B, 0x6F962E7C, 4, { 0x0EB13E05 } },
+		{ 0x914C798B, 0x86314398, 4, { 0x81C675FE } },
+		{ 0x914C798B, 0xB33F56D6, 9, { 0x3450EF27 } },
+		{ 0x914C798B, 0xCEFF1473, 6, { 0xB5397EC9 } },
+		{ 0x914C798B, 0xED6D3FFA, 5, { 0x2242A5B3, 0x90688205, 0xC5A4EC7D } },
+		{ 0x914C798B, 0xF81B3E85, 6, { 0xE9232350 } },
+		{ 0xFDAEE957, 0xB35ACE0E, 10, { 0x955C3152 } },
+	};
+
+	static constexpr uint32_t kBlackwater = joaat_hash("SHOP_BLK_TAILOR");
+	static constexpr uint32_t kSaintDenis = joaat_hash("SHOP_SDN_TAILOR");
+	static constexpr uint32_t kValentine = joaat_hash("SHOP_VAL_GENERAL_STORE");
+	static constexpr uint32_t kHats = 0xC1404AA2, kAccessories = 0xAD6A9874;
+	static constexpr uint32_t kHatPage = 0xE7071298, kAccessoryPage = 0x6949C39D;
+	static constexpr uint32_t kVestPage = 0xA64B1E60, kPantsPage = 0x25F01B6F, kBootPage = 0xD29E0DA8;
+	static constexpr uint32_t kGloveLayout = 0x4FC4FA7C, kGlovePage = 0xED89A37D;
+	static constexpr uint32_t kGloveStyle = 0x73EAB710, kFieldGloves = 0x431BF28B;
+	static constexpr uint32_t kGlovesAndTies = 0x6B86D454, kSuspenders = 0x79BA70BB, kSpurs = 0x4FE41D0F;
+
+	static bool IsStoreStyle(uint32_t item)
+	{
+		switch (item)
+		{
+			case joaat_hash("CLOTHING_STYLE_HAT_002"):
+			case joaat_hash("CLOTHING_STYLE_HAT_003"):
+			case joaat_hash("CLOTHING_STYLE_HAT_004"):
+			case joaat_hash("CLOTHING_STYLE_HAT_005"):
+			case joaat_hash("CLOTHING_STYLE_HAT_006"):
+			case joaat_hash("CLOTHING_STYLE_HAT_007"):
+			case joaat_hash("CLOTHING_STYLE_HAT_008"):
+			case joaat_hash("CLOTHING_STYLE_HAT_009"):
+			case joaat_hash("CLOTHING_STYLE_HAT_010"):
+			case joaat_hash("CLOTHING_STYLE_HAT_011"):
+			case joaat_hash("CLOTHING_STYLE_HAT_012"):
+			case joaat_hash("CLOTHING_STYLE_HAT_013"):
+			case joaat_hash("CLOTHING_STYLE_HAT_027"):
+			case joaat_hash("CLOTHING_STYLE_HAT_028"):
+			case joaat_hash("CLOTHING_STYLE_HAT_029"):
+			case joaat_hash("CLOTHING_STYLE_HAT_030"):
+			case joaat_hash("CLOTHING_STYLE_HAT_031"):
+			case joaat_hash("CLOTHING_STYLE_HAT_032"):
+			case joaat_hash("CLOTHING_STYLE_HAT_033"):
+			case joaat_hash("CLOTHING_STYLE_HAT_034"):
+			case joaat_hash("CLOTHING_STYLE_HAT_015"):
+			case joaat_hash("CLOTHING_STYLE_HAT_016"):
+			case joaat_hash("CLOTHING_STYLE_HAT_038"):
+			case joaat_hash("CLOTHING_STYLE_COAT_001"):
+			case joaat_hash("CLOTHING_STYLE_COAT_009"):
+			case joaat_hash("CLOTHING_STYLE_COAT_011"):
+			case joaat_hash("CLOTHING_STYLE_COAT_012"):
+			case joaat_hash("CLOTHING_STYLE_COAT_013"):
+			case joaat_hash("CLOTHING_STYLE_COAT_014"):
+			case joaat_hash("CLOTHING_STYLE_COAT_016"):
+			case joaat_hash("CLOTHING_STYLE_SHIRT_000"):
+			case joaat_hash("CLOTHING_STYLE_SHIRT_005"):
+			case joaat_hash("CLOTHING_STYLE_SHIRT_006"):
+			case joaat_hash("CLOTHING_STYLE_SHIRT_009"):
+			case joaat_hash("CLOTHING_STYLE_SHIRT_010"):
+			case joaat_hash("CLOTHING_STYLE_UST_000"):
+			case joaat_hash("CLOTHING_STYLE_VEST_000"):
+			case joaat_hash("CLOTHING_STYLE_VEST_004"):
+			case joaat_hash("CLOTHING_STYLE_VEST_009"):
+			case joaat_hash("CLOTHING_STYLE_VEST_010"):
+			case joaat_hash("CLOTHING_STYLE_VEST_011"):
+			case joaat_hash("CLOTHING_STYLE_PANTS_000_CHINO"):
+			case joaat_hash("CLOTHING_STYLE_PANTS_000_JEAN"):
+			case joaat_hash("CLOTHING_STYLE_PANTS_000_PADDED_SADDLE_CHINO"):
+			case joaat_hash("CLOTHING_STYLE_PANTS_000_SADDLE_CHINO"):
+			case joaat_hash("CLOTHING_STYLE_PANTS_000_SADDLE_JEAN"):
+			case joaat_hash("CLOTHING_STYLE_PANTS_006"):
+			case joaat_hash("CLOTHING_STYLE_PANTS_007"):
+			case joaat_hash("CLOTHING_STYLE_PANTS_011"):
+			case joaat_hash("CLOTHING_STYLE_PANTS_012"):
+			case joaat_hash("CLOTHING_STYLE_PANTS_013"):
+			case joaat_hash("CLOTHING_STYLE_BOOT_003"):
+			case joaat_hash("CLOTHING_STYLE_BOOT_004"):
+			case joaat_hash("CLOTHING_STYLE_BOOT_005"):
+			case joaat_hash("CLOTHING_STYLE_BOOT_006"):
+			case joaat_hash("CLOTHING_STYLE_BOOT_007"):
+			case joaat_hash("CLOTHING_STYLE_BOOT_008"):
+			case joaat_hash("CLOTHING_STYLE_BOOT_009"):
+			case joaat_hash("CLOTHING_STYLE_BOOT_010"):
+			case joaat_hash("CLOTHING_STYLE_BOOT_012"):
+			case joaat_hash("CLOTHING_STYLE_BOOT_015"):
+			case joaat_hash("CLOTHING_STYLE_BOOT_016"):
+			case joaat_hash("CLOTHING_STYLE_BOOT_017"):
+			case joaat_hash("CLOTHING_STYLE_BOOT_025"):
+			case joaat_hash("CLOTHING_STYLE_BOOT_026"):
+			case joaat_hash("CLOTHING_STYLE_BOOT_027"):
+			case joaat_hash("CLOTHING_STYLE_BOOT_028"):
+			case joaat_hash("CLOTHING_STYLE_BOOT_032"):
+			case joaat_hash("CLOTHING_STYLE_BOOT_033"):
+			case joaat_hash("CLOTHING_STYLE_BOOT_034"):
+			case joaat_hash("CLOTHING_STYLE_BOOT_036"):
+			case joaat_hash("CLOTHING_STYLE_BOOT_037"):
+			case joaat_hash("CLOTHING_STYLE_BOOT_000"):
+			case joaat_hash("CLOTHING_STYLE_GLOVES_001"):
+			case joaat_hash("CLOTHING_STYLE_GLOVES_002"):
+			case joaat_hash("CLOTHING_STYLE_GLOVES_004"):
+			case joaat_hash("CLOTHING_STYLE_NECKTIE_002"):
+			case joaat_hash("CLOTHING_STYLE_NECKTIE_003"):
+			case joaat_hash("CLOTHING_STYLE_SUSPENDERS_000"):
+			case joaat_hash("CLOTHING_STYLE_SUSPENDERS_005"):
+			case joaat_hash("CLOTHING_STYLE_SUSPENDERS_006"):
+			case joaat_hash("CLOTHING_STYLE_SUSPENDERS_007"):
+			case joaat_hash("CLOTHING_STYLE_SPATS_000"):
+			case joaat_hash("CLOTHING_STYLE_SPATS_001"):
+			case joaat_hash("CLOTHING_STYLE_SPURS_000"):
+			case joaat_hash("CLOTHING_STYLE_SPURS_001"):
+			case joaat_hash("CLOTHING_STYLE_SPURS_002"):
+			case joaat_hash("CLOTHING_STYLE_SPURS_003"):
+			case joaat_hash("CLOTHING_STYLE_SPURS_004"):
+			case joaat_hash("CLOTHING_STYLE_SPURS_005"):
+			case joaat_hash("CLOTHING_STYLE_SPURS_006"):
+			case joaat_hash("CLOTHING_STYLE_SPURS_013"):
+			case joaat_hash("CLOTHING_STYLE_SPURS_014"):
+			case joaat_hash("CLOTHING_STYLE_SPURS_022"):
+			case joaat_hash("CLOTHING_STYLE_CHAPS_000"):
+			case joaat_hash("CLOTHING_STYLE_CHAPS_002"):
+			case joaat_hash("CLOTHING_STYLE_GLOVES_000"):
+				return true;
+			default:
+				return false;
+		}
+	}
+
+	static uint32_t ExtraPage(uint32_t layout, uint32_t menu, uint32_t index)
+	{
+		if (layout != kBlackwater && layout != kSaintDenis) return 0;
+		if (menu == kHats && index == 6) return kHatPage;
+		if (menu == kAccessories && layout == kSaintDenis && index == 6) return kAccessoryPage;
+		return 0;
+	}
+
+	static const ColourPage *Colours(uint32_t layout, uint32_t page)
+	{
+		for (const auto &row : kColours)
+			if (row.layout == layout && row.page == page) return &row;
+		return nullptr;
+	}
 
 	struct StoreOutfit
 	{
@@ -14209,6 +14470,13 @@ namespace Tailor
 		{ joaat_hash("CLOTHING_OUTFIT_NEW_BLCKSHOP_002_H"), joaat_hash("CLOTHING_STYLE_OUTFIT_NEW_BLCKSHOP_002_H"), 240, 17 },
 	};
 
+	static bool IsShopOutfit(uint32_t item)
+	{
+		for (const auto &outfit : kStoreOutfits)
+			if (outfit.item == item) return true;
+		return false;
+	}
+
 	template<uint32_t Script>
 	struct OutfitShop
 	{
@@ -14234,13 +14502,171 @@ namespace Tailor
 		uint32_t s_programHash = Script;
 		scrNativeHandler s_isUnlocked = nullptr;
 		ShopScript::PriceHook s_pricing;
-		scrNativeHandler s_original = nullptr;
 		scrNativeHandler s_itemInfo = nullptr;
 		scrNativeHandler s_itemCost = nullptr;
 		scrNativeHandler *s_table = nullptr;
-		vector<scrNativeHandler *> s_stockSlots;
 		scrNativeHandler *s_incompatible = nullptr;
 		bool s_active = false;
+
+		enum ShopCall { Stock, StockItem, MenuId, MenuIndex, MenuPage, PageInfo, PageItem, ItemUI, CallCount };
+		struct Binding
+		{
+			scrNativeHandler *slot;
+			scrNativeHandler original, replacement;
+		};
+
+		scrNativeHandler original[CallCount] = {};
+		vector<Binding> bindings;
+
+		static void Forward(scrNativeHandler fn, scrNativeCallContext *ctx, uint32_t layout, uint32_t page, uint32_t index)
+		{
+			uint64_t args[6] = { layout, page, index };
+			for (uint32_t i = 3; i < ctx->m_ArgCount; ++i) args[i] = ctx->m_Args[i];
+			auto *saved = ctx->m_Args;
+			ctx->m_Args = args;
+			fn(ctx);
+			ctx->m_Args = saved;
+		}
+
+		static void FillItemUI(scrNativeCallContext *ctx)
+		{
+			auto &shop = Instance();
+			auto fn = shop.original[ItemUI];
+			if (!kIsTailor || !g_tailorUnlocker || !shop.s_active || !ctx->m_Args || ctx->m_ArgCount != 2 ||
+				!ctx->m_ReturnValue || ctx->GetArg<uint32_t>(0) != kGloveStyle || !ActiveShop()) return fn(ctx);
+
+			auto *ui = ctx->GetArg<uint64_t *>(1);
+			fn(ctx);
+			if (!ui || !*static_cast<const uint32_t *>(ctx->m_ReturnValue)) return;
+
+			static constexpr char fieldGloveArt[] = "ui_clothing_style_gloves_005";
+			uint64_t fields[18] = {};
+			if (!Satchel_Read(reinterpret_cast<uintptr_t>(ui), fields)) return;
+			for (size_t i = 3; i + 2 < _countof(fields); i += 3)
+			{
+				if (uint32_t(fields[i + 2]) != joaat_hash("grid_of_4_layout_0")) continue;
+				ui[i] = reinterpret_cast<uintptr_t>(fieldGloveArt);
+				break;
+			}
+		}
+
+		template<ShopCall call>
+		static void Catalogue(scrNativeCallContext *ctx)
+		{
+			auto &shop = Instance();
+			auto fn = shop.original[call];
+			constexpr uint32_t count = call == PageItem ? 6 : (call == MenuIndex || call == MenuPage ? 4 : 3);
+			if (!g_tailorUnlocker || !shop.s_active || ctx->m_ArgCount != count || !ctx->m_Args ||
+				!ctx->m_ReturnValue || !shop.ActiveShop()) return fn(ctx);
+			const uint32_t layout = ctx->GetArg<uint32_t>(0);
+			const uint32_t key = ctx->GetArg<uint32_t>(1);
+			auto *out = ctx->GetArg<uint64_t *>(call == PageItem ? 3 : count - 1);
+			auto *ok = static_cast<uint32_t *>(ctx->m_ReturnValue);
+			if (!out) return fn(ctx);
+
+			if (call == StockItem)
+			{
+				fn(ctx);
+				if (!*ok && layout == joaat_hash("ST_TAILOR") && (key == 0x1DE06143 || key == 0xFCE79F5E))
+				{
+					uint64_t args[] = { kClothingStock, key, ctx->m_Args[2] };
+					*ok = Query(fn, args, 3) && uint32_t(out[0]) == key;
+					if (*ok) out[2] = 0;
+				}
+				return;
+			}
+			if (call == MenuId || call == MenuIndex)
+			{
+				fn(ctx);
+				if (*ok && ExtraPage(layout, uint32_t(out[0]), uint32_t(out[5]))) ++out[5];
+				return;
+			}
+			if (call == MenuPage)
+			{
+				const uint32_t index = ctx->GetArg<uint32_t>(2);
+				if ((layout == kBlackwater || layout == kSaintDenis) && key == kAccessories && index >= 3)
+				{
+					if (index >= 7) { *ok = 0; return; }
+					if (index > 3) return Forward(fn, ctx, layout, key, index - 1);
+					*out = kAccessoryPage;
+				}
+				else
+				{
+					const auto page = ExtraPage(layout, key, index);
+					if (!page) return fn(ctx);
+					*out = page;
+				}
+				*ok = 1;
+				return;
+			}
+
+			const bool book = layout == kBlackwater || layout == kSaintDenis;
+			const bool gloves = layout == kGloveLayout && key == kGlovePage;
+			if (call == PageInfo)
+			{
+				if (book && (key == kHatPage || key == kAccessoryPage || key == kVestPage))
+				{
+					uint64_t args[] = { kValentine, key == kVestPage ? 0x4DCF09B1u : key, ctx->m_Args[2] };
+					*ok = Query(fn, args, 3);
+					if (*ok) out[0] = key;
+					return;
+				}
+				fn(ctx);
+				if (!*ok || uint32_t(out[0]) != key) return;
+				if (gloves) out[3] = 1;
+				else if (const auto *row = Colours(layout, key))
+					if (uint32_t(out[3]) == row->count) out[3] = row->count + row->extra.size();
+				return;
+			}
+
+			const uint32_t index = ctx->GetArg<uint32_t>(2);
+			if (book && index < 4)
+			{
+				if (key == kHatPage)
+				{
+					if (index < 2) return Forward(fn, ctx, kValentine, key, index + 2);
+					if (index == 2) return Forward(fn, ctx, kValentine, 0x4254C936, 0);
+					return Forward(fn, ctx, layout, kPantsPage, 3);
+				}
+				if (key == kGlovesAndTies)
+				{
+					if (index == 0) return fn(ctx);
+					if (index == 1) return Forward(fn, ctx, kGloveLayout, 0x0C7F4278, 1);
+					if (index == 2) return Forward(fn, ctx, layout, key, 3);
+					return Forward(fn, ctx, layout, kSuspenders, 0);
+				}
+				if (key == kSuspenders)
+				{
+					if (index < 2) return Forward(fn, ctx, layout, key, index + 1);
+					return Forward(fn, ctx, kValentine, kAccessoryPage, index - 1);
+				}
+				if (key == kAccessoryPage)
+				{
+					if (index == 0) return Forward(fn, ctx, layout, kSuspenders, 3);
+					if (index == 1) return Forward(fn, ctx, layout, kSpurs, 0);
+					return Forward(fn, ctx, layout, kGlovesAndTies, index - 1);
+				}
+				if (key == kSpurs)
+				{
+					if (index < 3) return Forward(fn, ctx, layout, key, index + 1);
+					return Forward(fn, ctx, layout, kBootPage, 3);
+				}
+				if (key == kVestPage) return Forward(fn, ctx, kValentine, 0x4DCF09B1, index);
+				if (key == kPantsPage && index == 3) return Forward(fn, ctx, kValentine, 0x134A289C, index);
+				if (key == kBootPage && index == 3) return Forward(fn, ctx, kValentine, 0x509A9F45, 1);
+			}
+			if (gloves)
+			{
+				if (index != 0) { *ok = 0; return; }
+				Forward(fn, ctx, layout, key, 2);
+				if (*ok && uint32_t(*out) != kFieldGloves) *ok = 0;
+				return;
+			}
+			const auto *row = Colours(layout, key);
+			if (!row || index < row->count || index - row->count >= row->extra.size()) return fn(ctx);
+			Forward(fn, ctx, layout, key, 0);
+			if (*ok) *out = row->extra.begin()[index - row->count];
+		}
 
 		static bool IsTailor(uint32_t shop)
 		{
@@ -14304,7 +14730,7 @@ namespace Tailor
 			uint64_t info[6] = {};
 			uint64_t itemArgs[] = { item, reinterpret_cast<uintptr_t>(info) };
 			if (!Query(s_itemInfo, itemArgs, _countof(itemArgs)) ||
-				info[2] != kClothing || info[1] == kOutfit)
+				uint32_t(info[2]) != kClothing || !IsGarmentCategory(uint32_t(info[1])))
 				return false;
 
 			ShopScript::AcquireCost cost = {};
@@ -14313,20 +14739,20 @@ namespace Tailor
 			uint64_t costArgs[] = { item, ShopScript::kShopCost, reinterpret_cast<uintptr_t>(&cost) };
 			if (!Query(s_itemCost, costArgs, _countof(costArgs))) return false;
 			const auto *cash = ShopScript::FindCashEntry(cost);
-			return cash && static_cast<int32_t>(cash->amount) > 0;
+			return cash && uint32_t(cost.count) == 1 && static_cast<int32_t>(cash->amount) > 0;
 		}
 
 		void HandleStockRequirement(scrNativeCallContext *ctx)
 		{
 			if (ctx->m_ArgCount != 5)
 			{
-				s_original(ctx);
+				original[Stock](ctx);
 				return;
 			}
 			const uint32_t stock = ctx->GetArg<uint32_t>(0);
 			const uint32_t item = ctx->GetArg<uint32_t>(1);
 			auto *rule = ctx->GetArg<uint64_t *>(4);
-			s_original(ctx);
+			original[Stock](ctx);
 
 			constexpr uint32_t mainStock = kIsTailor ? joaat_hash("ST_TAILOR") : joaat_hash("ST_GENERAL");
 			if (!g_tailorUnlocker || !s_active || (stock != kClothingStock && stock != mainStock) ||
@@ -14335,12 +14761,13 @@ namespace Tailor
 			const uint32_t shop = ActiveShop();
 			if (!shop) return;
 
-			if (rule[0] == kInShop)
+			const uint32_t type = uint32_t(rule[0]), value = uint32_t(rule[1]);
+			if (type == kInShop || type == joaat_hash("INV_REQ_TYPE_PLAYER_HAS_ITEM"))
 			{
-				if (!kIsTailor || stock != kClothingStock ||
-					rule[1] == (shop == 17 ? joaat_hash("SHOP_BLK_TAILOR") : joaat_hash("SHOP_SDN_TAILOR")) ||
-					!IsRetailGarment(item))
-					return;
+				if (!kIsTailor || stock != kClothingStock) return;
+				if (type == kInShop && value == (shop == 17 ? kBlackwater : kSaintDenis)) return;
+				if (type != kInShop && !IsShopOutfit(value)) return;
+				if (!IsStoreStyle(item) && !IsRetailGarment(item)) return;
 			}
 			else
 			{
@@ -14366,17 +14793,17 @@ namespace Tailor
 			s_active = false;
 			if (liveTable && liveTable == s_table)
 			{
-				for (auto *slot : s_stockSlots)
+				for (const auto &binding : bindings)
 				{
 					scrNativeHandler current = nullptr;
-					if (!Satchel_Read(reinterpret_cast<uintptr_t>(slot), current) ||
-						(current == FillStockRequirement && !ShopScript::ExchangeSlot(slot, current, s_original)))
+					if (!Satchel_Read(reinterpret_cast<uintptr_t>(binding.slot), current) ||
+						(current == binding.replacement && !ShopScript::ExchangeSlot(binding.slot, current, binding.original)))
 						return false;
 				}
 			}
 			if (!s_pricing.Restore(liveTable && liveTable == s_table, RoundOutfitPrice)) return false;
 			s_table = nullptr;
-			s_stockSlots.clear();
+			bindings.clear();
 			return true;
 		}
 
@@ -14386,8 +14813,6 @@ namespace Tailor
 			if (!lookup) return false;
 			s_pricing.s_round = lookup(0xF2DB717A73826179ull);
 			s_isUnlocked = lookup(0xC4B660C7B6040E75ull);
-			s_original = lookup(0xE0EA5C031AE5539Full);
-			if (!s_original) return false;
 			if (kIsTailor)
 			{
 				s_itemInfo = lookup(0xFE90ABBCBFDC13B2ull);
@@ -14398,21 +14823,37 @@ namespace Tailor
 			vector<scrNativeHandler> entries(count);
 			if (!Satchel_Read(reinterpret_cast<uintptr_t>(table), entries.data(), entries.size() * sizeof(entries[0])))
 				return false;
-			vector<scrNativeHandler *> slots;
-			for (size_t i = 0; i < entries.size(); ++i)
-				if (entries[i] == s_original) slots.push_back(&table[i]);
-			if (slots.empty()) return false;
-
-			s_stockSlots.reserve(slots.size());
-			s_table = table;
-			for (auto *slot : slots)
+			constexpr uint64_t hashes[CallCount] = {
+				0xE0EA5C031AE5539Full, 0xCFB06801F5099B25ull, 0xD66114469978B55Bull,
+				0xF04247092F193B75ull, 0x9A60570657A7B635ull, 0xB347C100DF0C9B7Full, 0xF32BEF578B3DBAE8ull,
+				0xB86F7CC2DC67AC60ull
+			};
+			const scrNativeHandler handlers[CallCount] = {
+				FillStockRequirement, Catalogue<StockItem>, Catalogue<MenuId>, Catalogue<MenuIndex>,
+				Catalogue<MenuPage>, Catalogue<PageInfo>, Catalogue<PageItem>, FillItemUI
+			};
+			vector<Binding> pending;
+			for (int j = 0; j < (kIsTailor ? CallCount : 1); ++j)
 			{
-				if (!ShopScript::ExchangeSlot(slot, s_original, FillStockRequirement))
+				original[j] = lookup(hashes[j]);
+				if (!original[j] && j == ItemUI) continue;
+				if (!original[j]) return false;
+				const auto start = pending.size();
+				for (size_t i = 0; i < entries.size(); ++i)
+					if (entries[i] == original[j]) pending.push_back({ table + i, original[j], handlers[j] });
+				if (pending.size() == start && j != ItemUI) return false;
+			}
+
+			bindings.reserve(pending.size());
+			s_table = table;
+			for (const auto &binding : pending)
+			{
+				if (!ShopScript::ExchangeSlot(binding.slot, binding.original, binding.replacement))
 				{
 					Restore(table);
 					return false;
 				}
-				s_stockSlots.push_back(slot);
+				bindings.push_back(binding);
 			}
 			s_pricing.Install(program, table, entries, RoundOutfitPrice, kIsTailor);
 			s_active = true;
